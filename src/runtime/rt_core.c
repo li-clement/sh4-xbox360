@@ -47,13 +47,13 @@ void rt_log(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
-#if defined(__SWITCH__) || defined(__PS3__)
+#if defined(__SWITCH__) || defined(__XBOX360__)
     static FILE *log;  /* 真机无控制台输出：在游戏目录写入 sh4.log 便于排查问题 */
     static int log_tried;
     if (!log_tried) {
         log_tried = 1;
-#ifdef __PS3__
-        log = fopen("/dev_hdd0/game/SH4PS3001/USRDIR/sh4.log", "w");
+#ifdef __XBOX360__
+        log = fopen("game:\\sh4.log", "w");
         if (!log) log = fopen("sh4.log", "w");
 #else
         log = fopen("sh4.log", "w");
@@ -123,11 +123,11 @@ static void on_crash(uintptr_t a) {
 
 /* ---- guest address space: one 4 GB arena, guest VA = offset into it ---- */
 #define GUEST_LOW_GUARD 0x10000u     /* null pointer reads fault */
-#ifdef __PS3__
+#ifdef __XBOX360__
 extern uint32_t g_ps3_heap_hi;
 extern uint32_t g_ps3_heap_split;
 #define HEAP_LO 0x10000000u
-#define HEAP_HI g_ps3_heap_hi  /* 动态探测到的 PS3 最大可用访客堆上限 */
+#define HEAP_HI g_ps3_heap_hi  /* 动态探测到的主机最大可用访客堆上限 */
 #else
 #define HEAP_LO 0x10000000u
 #define HEAP_HI 0xF0000000u
@@ -140,7 +140,7 @@ extern uint32_t g_ps3_heap_split;
 static void arena_init(void) { g_xbox_mem_offset = (ptrdiff_t)host_arena_reserve(); }
 static uint32_t image_lo, image_hi;  /* the loaded exe */
 
-#ifdef __PS3__
+#ifdef __XBOX360__
 /* ---- PS3 compact coalescing allocator (16-byte aligned, 1 MB quarantine) ----
  * Replaces the power-of-two + 64 MB quarantine allocator so guest heap fits comfortably in 256 MB XDR RAM. */
 typedef struct Ps3Blk {
@@ -810,21 +810,9 @@ static void game_thread(void *unused) {
 }
 
 int main(int argc, char **argv) {
-#ifdef __PS3__
-    char dir_buf[512];
-    const char *dir = "/dev_hdd0/game/SH4PS3001/USRDIR";
-    if (argc > 0 && argv[0] && strchr(argv[0], '/')) {
-        snprintf(dir_buf, sizeof dir_buf, "%s", argv[0]);
-        char *sl = strrchr(dir_buf, '/');
-        if (sl) {
-            *sl = 0;
-            /* 若启动目录（如 /app_home）不含 sh4.exe，则回退到内置游戏目录 */
-            char probe[600];
-            snprintf(probe, sizeof probe, "%s/sh4.exe", dir_buf);
-            FILE *pf = fopen(probe, "rb");
-            if (pf) { fclose(pf); dir = dir_buf; }
-        }
-    }
+#ifdef __XBOX360__
+    const char *dir = "game:";
+    (void)argc; (void)argv;
 #elif defined(__SWITCH__)
     const char *dir = "sdmc:/switch/sh4-nx";
     (void)argc; (void)argv;
@@ -837,7 +825,12 @@ int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : getenv("SH4_DIR");
 #endif
     if (dir) snprintf(rt_game_dir, sizeof rt_game_dir, "%s", dir);
+#ifdef __XBOX360__
+    /* Xbox 360 上 game: 为挂载卷前缀，部分 newlib 实现不支持 chdir("game:") */
+    if (chdir(rt_game_dir)) rt_log("chdir(%s) skipped on Xbox 360", rt_game_dir);
+#else
     if (chdir(rt_game_dir)) rt_fatal("cannot enter %s", rt_game_dir);
+#endif
     rt_trace = getenv("SH4_TRACE") != NULL;
     read_ini();
     if (getenv("SH4_COVER")) cover_from = abs(atoi(getenv("SH4_COVER"))), cover_all = atoi(getenv("SH4_COVER")) < 0;
@@ -845,15 +838,14 @@ int main(int argc, char **argv) {
 
     host_crash_handlers(on_crash);
     arena_init();
-#ifndef __PS3__
-    /* PS3 上 g_flat_table 需占用约 13.7 MB 连续 C 堆，会耗尽预留给 load_exe 与 pl_mpeg 的内存余量；
-     * 未初始化平坦表时 recomp_lookup 会自动回退到二分查找（9850 项）。 */
+#ifndef __XBOX360__
+    /* 主机上 g_flat_table 需占用约 13.7 MB 连续 C 堆；未初始化平坦表时 recomp_lookup 会自动回退到二分查找（9850 项）。 */
     recomp_dispatch_init();
 #endif
     load_exe("sh4.exe");
     game_init();
     if (cover_from >= 0) cover = calloc((g_xbox_code_hi - g_xbox_code_lo) / 8 + 1, 1);
-#ifdef __PS3__
+#ifdef __XBOX360__
     host_thread_start(game_thread, NULL, 2u << 20);
 #else
     host_thread_start(game_thread, NULL, 16u << 20);

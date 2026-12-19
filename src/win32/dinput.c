@@ -1,7 +1,7 @@
 /* DINPUT8: a keyboard and one gamepad, read from SDL. */
 #include "../runtime/rt.h"
-#ifdef __PS3__
-#include <io/pad.h>
+#ifdef __XBOX360__
+#include <xsdk/kernel.h>
 #else
 #include <SDL2/SDL.h>
 #endif
@@ -14,39 +14,25 @@ enum { DEV_KEYBOARD = 1, DEV_MOUSE, DEV_PAD };
 #define DEV_MAX(o) MEM32((o) + 16)
 #define DEV_FORMAT(o) MEM32((o) + 20)  /* the game's DIDATAFORMAT */
 
-#ifdef __PS3__
-static int ps3_pad_inited;
-static padData ps3_pad_data;
-static int ps3_pad_ok;
-
-static void ps3_pad_reset_neutral(void) {
-    memset(&ps3_pad_data, 0, sizeof ps3_pad_data);
-    ps3_pad_data.ANA_L_H = 128;
-    ps3_pad_data.ANA_L_V = 128;
-    ps3_pad_data.ANA_R_H = 128;
-    ps3_pad_data.ANA_R_V = 128;
-}
+#ifdef __XBOX360__
+static INPUT_STATE x360_pad_state;
+static int x360_pad_ok;
+static int x360_pad_logged;
 
 static int get_pad(void) {
-    if (!ps3_pad_inited) {
-        ps3_pad_reset_neutral();
-        ioPadInit(7);
-        ps3_pad_inited = 1;
-    }
-    padInfo2 info;
-    if (ioPadGetInfo2(&info) == 0 && info.port_status[0]) {
-        /* Drain queued pad packets so frame drops never leave stale/delayed input. */
-        for (int n = 0; n < 4; n++) {
-            padData tmp;
-            memset(&tmp, 0, sizeof tmp);
-            if (ioPadGetData(0, &tmp) == 0 && tmp.len > 0) ps3_pad_data = tmp;
-            else break;
+    INPUT_STATE st;
+    memset(&st, 0, sizeof st);
+    if (XamInputGetState(0, 0, &st) == ERROR_SUCCESS) {
+        x360_pad_state = st;
+        x360_pad_ok = 1;
+        if (!x360_pad_logged) {
+            x360_pad_logged = 1;
+            rt_log("x360 pad connected on port 0");
         }
-        ps3_pad_ok = 1;
         return 1;
     }
-    ps3_pad_reset_neutral();
-    ps3_pad_ok = 0;
+    memset(&x360_pad_state, 0, sizeof x360_pad_state);
+    x360_pad_ok = 0;
     return 0;
 }
 #else
@@ -78,7 +64,7 @@ METHOD(dev_GetCapabilities, 2) {
     uint32_t c = ARG(1), kind = DEV_KIND(THIS);
     MEM32_W(c + 4, 1 | (kind == DEV_PAD ? 0x100 : 0));  /* DIDC_ATTACHED | DIDC_FORCEFEEDBACK */
     MEM32_W(c + 8, kind == DEV_PAD ? 0x10215 : 0x13);
-    MEM32_W(c + 12, kind == DEV_PAD ? 4 : 0);           /* axes */
+    MEM32_W(c + 12, kind == DEV_PAD ? 6 : 0);           /* axes */
     MEM32_W(c + 16, kind == DEV_PAD ? 12 : 256);        /* buttons */
     MEM32_W(c + 20, kind == DEV_PAD ? 1 : 0);           /* POVs */
     return 0;
@@ -88,7 +74,8 @@ METHOD(dev_GetCapabilities, 2) {
 typedef struct { uint32_t guid, ofs, type; const char *name; } PadObj;
 static const PadObj pad_objs[] = {
     {0xA36D02E0u, 0, 0x002, "X Axis"}, {0xA36D02E1u, 4, 0x102, "Y Axis"},
-    {0xA36D02E2u, 8, 0x202, "Z Axis"}, {0xA36D02E3u, 20, 0x502, "Z Rotation"},
+    {0xA36D02E2u, 8, 0x202, "Z Axis"}, {0xA36D02F4u, 12, 0x302, "X Rotation"},
+    {0xA36D02F5u, 16, 0x402, "Y Rotation"}, {0xA36D02E3u, 20, 0x502, "Z Rotation"},
     {0xA36D02F2u, 32, 0x010, "Hat Switch"},
     {0xA36D02F0u, 48, 0x004, "Button 0"}, {0xA36D02F0u, 49, 0x104, "Button 1"}, {0xA36D02F0u, 50, 0x204, "Button 2"},
     {0xA36D02F0u, 51, 0x304, "Button 3"}, {0xA36D02F0u, 52, 0x404, "Button 4"}, {0xA36D02F0u, 53, 0x504, "Button 5"},
@@ -192,14 +179,13 @@ METHOD(dev_Poll, 1) { return 0; }
 static int ff_muted;  /* DISFFC_STOPALL / SETACTUATORSOFF */
 
 static void rumble(uint32_t mag, uint32_t dur_us) {
-#ifdef __PS3__
+#ifdef __XBOX360__
     (void)dur_us;
-    if (!ps3_pad_inited || !ps3_pad_ok) return;
+    if (!x360_pad_ok) return;
     if (ff_muted) mag = 0;
-    padActParam act = {0};
-    act.small_motor = mag > 3000 ? 1 : 0;
-    act.large_motor = (u8)(mag > 10000 ? 255 : mag * 255u / 10000);
-    ioPadSetActDirect(0, &act);
+    uint16_t v = (uint16_t)(mag > 10000 ? 0xFFFF : mag * 0xFFFFu / 10000);
+    INPUT_VIBRATION vib = { .left_motor_speed = v, .right_motor_speed = v };
+    XamInputSetState(0, 0, &vib);
 #else
     SDL_GameController *c = get_pad();
     if (!c) return;
@@ -324,7 +310,7 @@ METHOD(dev_GetDeviceData, 5) {
     return 0;
 }
 
-#ifndef __PS3__
+#ifndef __XBOX360__
 /* SDL scancode -> DirectInput key code (PC scan code set 1). */
 static const uint8_t dik[SDL_NUM_SCANCODES] = {
     [SDL_SCANCODE_ESCAPE] = 0x01, [SDL_SCANCODE_1] = 0x02, [SDL_SCANCODE_2] = 0x03, [SDL_SCANCODE_3] = 0x04,
@@ -367,46 +353,61 @@ static uint32_t axis(uint32_t dev, int v) {  /* -32768..32767 to the range the g
 enum { OBJ_AXIS, OBJ_BUTTON, OBJ_POV };
 static const uint32_t axis_guid[4] = {0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u, 0xA36D02E3u};  /* X Y Z Rz */
 
-#ifdef __PS3__
-static int32_t pad_axis(int ok, uint32_t dev, int i) {
-    if (!ok) return (int32_t)axis(dev, 0);
-    int v = 128;
-    if (i == 0) v = ps3_pad_data.ANA_L_H;
-    else if (i == 1) v = ps3_pad_data.ANA_L_V;
-    else if (i == 2) v = ps3_pad_data.ANA_R_H;
-    else if (i == 3) v = ps3_pad_data.ANA_R_V;
-    int d = v - 128;
-    if (d >= -16 && d <= 16) return (int32_t)axis(dev, 0);
-    int scaled = d > 0 ? ((d - 16) * 32767 / (127 - 16))
-                       : ((d + 16) * 32768 / (128 - 16));
+#ifdef __XBOX360__
+static int x360_deadzone(int v) {
+    const int dz = 4096;
+    if (v >= -dz && v <= dz) return 0;
+    int scaled = v > 0 ? ((v - dz) * 32767 / (32767 - dz))
+                       : ((v + dz) * 32768 / (32768 - dz));
     if (scaled > 32767) scaled = 32767;
     if (scaled < -32768) scaled = -32768;
-    return (int32_t)axis(dev, scaled);
+    return scaled;
+}
+
+static int32_t pad_axis(int ok, uint32_t dev, int i) {
+    if (!ok) return (int32_t)axis(dev, 0);
+    int v = 0;
+    if (i == 0) v = x360_pad_state.gamepad.thumb_lx;
+    else if (i == 1) v = -(int)x360_pad_state.gamepad.thumb_ly;  /* XInput +Y is up; DirectInput -Y is up */
+    else if (i == 2) v = x360_pad_state.gamepad.thumb_rx;
+    else if (i == 3) v = -(int)x360_pad_state.gamepad.thumb_ry;
+    static int dbg_rs_logged = 0;
+    if (!dbg_rs_logged && (i == 2 || i == 3) && (v > 8000 || v < -8000)) {
+        dbg_rs_logged = 1;
+        rt_log("DBG PAD right stick axis=%d raw=%d (lx=%d ly=%d rx=%d ry=%d)",
+               i, v, x360_pad_state.gamepad.thumb_lx, x360_pad_state.gamepad.thumb_ly,
+               x360_pad_state.gamepad.thumb_rx, x360_pad_state.gamepad.thumb_ry);
+    }
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return (int32_t)axis(dev, x360_deadzone(v));
 }
 
 static int pad_button(int ok, int i) {
     if (!ok || i >= 12) return 0;
+    uint16_t b = x360_pad_state.gamepad.buttons;
     switch (i) {
-    case 0: return ps3_pad_data.BTN_SQUARE;
-    case 1: return ps3_pad_data.BTN_CROSS;
-    case 2: return ps3_pad_data.BTN_CIRCLE;
-    case 3: return ps3_pad_data.BTN_TRIANGLE;
-    case 4: return ps3_pad_data.BTN_L1;
-    case 5: return ps3_pad_data.BTN_R1;
-    case 6: return ps3_pad_data.BTN_L2;
-    case 7: return ps3_pad_data.BTN_R2;
-    case 8: return ps3_pad_data.BTN_SELECT;
-    case 9: return ps3_pad_data.BTN_START;
-    case 10: return ps3_pad_data.BTN_L3;
-    case 11: return ps3_pad_data.BTN_R3;
+    case 0: return (b & INPUT_GAMEPAD_X) != 0;
+    case 1: return (b & INPUT_GAMEPAD_A) != 0;
+    case 2: return (b & INPUT_GAMEPAD_B) != 0;
+    case 3: return (b & INPUT_GAMEPAD_Y) != 0;
+    case 4: return (b & INPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+    case 5: return (b & INPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+    case 6: return x360_pad_state.gamepad.left_trigger > 64;
+    case 7: return x360_pad_state.gamepad.right_trigger > 64;
+    case 8: return (b & INPUT_GAMEPAD_BACK) != 0;
+    case 9: return (b & INPUT_GAMEPAD_START) != 0;
+    case 10: return (b & INPUT_GAMEPAD_LEFT_THUMB) != 0;
+    case 11: return (b & INPUT_GAMEPAD_RIGHT_THUMB) != 0;
     }
     return 0;
 }
 
 static uint32_t pad_pov(int ok) {
     if (!ok) return 0xFFFFFFFFu;
-    int dx = (int)ps3_pad_data.BTN_RIGHT - (int)ps3_pad_data.BTN_LEFT;
-    int dy = (int)ps3_pad_data.BTN_DOWN - (int)ps3_pad_data.BTN_UP;
+    uint16_t b = x360_pad_state.gamepad.buttons;
+    int dx = ((b & INPUT_GAMEPAD_DPAD_RIGHT) ? 1 : 0) - ((b & INPUT_GAMEPAD_DPAD_LEFT) ? 1 : 0);
+    int dy = ((b & INPUT_GAMEPAD_DPAD_DOWN) ? 1 : 0) - ((b & INPUT_GAMEPAD_DPAD_UP) ? 1 : 0);
     static const int pov[3][3] = {{31500, 0, 4500}, {27000, -1, 9000}, {22500, 18000, 13500}};
     return (dx || dy) ? (uint32_t)pov[dy + 1][dx + 1] : 0xFFFFFFFFu;
 }
@@ -446,28 +447,35 @@ static uint32_t pad_pov(SDL_GameController *c) {  /* hundredths of a degree cloc
 /* Fills the state in the game's own DIDATAFORMAT: each DIOBJECTDATAFORMAT (pguid, dwOfs, dwType,
  * dwFlags) names an object by GUID and/or type and instance, and where its value goes. */
 static void pad_state(uint32_t dev, uint32_t out, uint32_t size) {
-#ifdef __PS3__
+#ifdef __XBOX360__
     int c = get_pad();
 #else
     SDL_GameController *c = get_pad();
 #endif
     memset(GPTR(out), 0, size);
     uint32_t fmt = DEV_FORMAT(dev), n = fmt ? MEM32(fmt + 16) : 0, objs = fmt ? MEM32(fmt + 20) : 0;
+    static int dbg_fmt_logged = 0;
+    int do_fmt_log = (!dbg_fmt_logged && n > 0);
+    if (do_fmt_log) dbg_fmt_logged = 1;
     int next[3] = {0, 0, 0};
     for (uint32_t i = 0; i < n; i++) {
         uint32_t o = objs + 16 * i, guid = MEM32(o) ? MEM32(MEM32(o)) : 0, ofs = MEM32(o + 4), type = MEM32(o + 8);
-        int kind = -1, inst;
+        int kind = -1, inst = -1;
         for (int a = 0; a < 4; a++) if (guid == axis_guid[a]) kind = OBJ_AXIS, inst = a;
+        if (kind < 0 && guid == 0xA36D02F4u) kind = OBJ_AXIS, inst = 2;
+        else if (kind < 0 && guid == 0xA36D02F5u) kind = OBJ_AXIS, inst = 3;
         if (kind < 0) {
             if (guid == 0xA36D02F0u || (!guid && (type & 0xC))) kind = OBJ_BUTTON;
             else if (guid == 0xA36D02F2u || (!guid && (type & 0x10))) kind = OBJ_POV;
             else if (!guid && (type & 0x3)) kind = OBJ_AXIS;
             else {  /* Rx, Ry, sliders: not on this pad, so at rest (zero would be full deflection) */
+                if (do_fmt_log && (type & 0x3)) rt_log("DBG PAD fmt skip axis i=%u guid=%08X ofs=%u type=%08X", i, guid, ofs, type);
                 if (ofs + 4 <= size && (type & 0x3)) MEM32_W(out + ofs, axis(dev, 0));
                 continue;
             }
             inst = (type & 0xFFFF00u) == 0xFFFF00u ? next[kind]++ : (int)((type >> 8) & 0xFFFF);
         }
+        if (do_fmt_log && kind == OBJ_AXIS) rt_log("DBG PAD fmt axis i=%u guid=%08X ofs=%u type=%08X inst=%d", i, guid, ofs, type, inst);
         if (ofs + 4 > size) continue;
         if (kind == OBJ_AXIS) MEM32_W(out + ofs, inst < 4 ? (uint32_t)pad_axis(c, dev, inst) : axis(dev, 0));
         else if (kind == OBJ_BUTTON) MEM8_W(out + ofs, pad_button(c, inst) ? 0x80 : 0);
@@ -475,7 +483,7 @@ static void pad_state(uint32_t dev, uint32_t out, uint32_t size) {
     }
 }
 
-#ifndef __PS3__
+#ifndef __XBOX360__
 /* Testing: SH4_KEYS="12:Return,14.5:Down,20:Up+8" holds each key for 150 ms (or +seconds) at that many
  * seconds after start. */
 static int scripted_key(int scancode) {
@@ -500,7 +508,7 @@ static int scripted_key(int scancode) {
 METHOD(dev_GetDeviceState, 3) {
     uint32_t kind = DEV_KIND(THIS), size = ARG(1), out = ARG(2);
     rt_pump_events();
-#ifndef __PS3__
+#ifndef __XBOX360__
     if (kind == DEV_KEYBOARD) {
         int n;
         const uint8_t *k = SDL_GetKeyboardState(&n);
@@ -575,7 +583,7 @@ static const ComEntry di_vt[] = {
 };
 
 WINAPI(DirectInput8Create, "DirectInput8Create", 5) {
-#ifndef __PS3__
+#ifndef __XBOX360__
     SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
 #endif
     MEM32_W(ARG(3), com_new(com_vtable(di_vt, sizeof di_vt / sizeof *di_vt), 8));

@@ -1,33 +1,60 @@
 cmake_minimum_required(VERSION 3.20)
-project(sh4nx C)
+project(sh4-x360 LANGUAGES C)
 
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+# 用法（在 Linux/Debian 13 或 WSL 容器中构建，需先安装 xenosworks/xsdk）：
+#   # CMake 固定读取源码根目录的 CMakeLists.txt，构建前可临时替换或通过子目录引入：
+#   cp CMakeLists.x360.txt CMakeLists.txt   #（建议先备份原 CMakeLists.txt）
+#   cmake -B build-x360 -S . \
+#     -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk/cmake/xsdk.cmake \
+#     -DXSDK_TOOLCHAIN=$HOME/xsdk-gcc
+#   cmake --build build-x360 -j$(nproc)
+#
+# 构建完成后可将生成目录中的 sh4-x360.xex 拖入 macXenos（File > Open）运行测试。
+
+file(GLOB GEN_SRCS "src/recomp/gen/*.c")
+file(GLOB WIN32_SRCS "src/win32/*.c")
+
+set(RT_SRCS
+    src/runtime/rt_core.c
+    src/runtime/host_x360.c
+    ${WIN32_SRCS}
+    src/d3d8/d3d8_x360.c
+    src/game/sh4.c
+)
+
+add_executable(sh4-x360 ${RT_SRCS} ${GEN_SRCS})
+
+target_include_directories(sh4-x360 PRIVATE
+    src/recomp/gen
+    third_party/pl_mpeg
+)
+
+target_compile_definitions(sh4-x360 PRIVATE
+    __XBOX360__=1
+)
+
+# 保留 -fwrapv 与 -fno-strict-aliasing 以确保 x86->C 静态重编译语义一致
+target_compile_options(sh4-x360 PRIVATE
+    -O2
+    -fwrapv
+    -fno-strict-aliasing
+    -Wno-nonnull
+)
+
+# 生成代码体积较大，单独使用 -O1 加快编译速度并降低寄存器压力
+set_source_files_properties(${GEN_SRCS} PROPERTIES
+    COMPILE_OPTIONS "-O1;-fwrapv;-fno-strict-aliasing;-w"
+)
+
+target_link_libraries(sh4-x360 PRIVATE m)
+
+if(COMMAND xsdk_add_shaders)
+    xsdk_add_shaders(sh4-x360
+        src/d3d8/sh4_x360.vert
+        src/d3d8/sh4_x360.frag
+    )
 endif()
 
-file(GLOB GEN CONFIGURE_DEPENDS src/recomp/gen/*.c)
-file(GLOB RT CONFIGURE_DEPENDS src/runtime/*.c src/win32/*.c src/d3d8/*.c src/game/*.c)
-
-add_executable(sh4 ${GEN} ${RT})
-target_include_directories(sh4 PRIVATE src/recomp/gen)
-# Lifted code relies on wrapping arithmetic and type punning through guest memory.
-target_compile_options(sh4 PRIVATE -fwrapv -fno-strict-aliasing)
-set_source_files_properties(${GEN} PROPERTIES COMPILE_OPTIONS "-w")
-
-if(NINTENDO_SWITCH)
-  # Built with the devkitPro toolchain (tools/build-switch.sh); OpenGL comes through EGL and mesa.
-  target_include_directories(sh4 PRIVATE ${DEVKITPRO}/portlibs/switch/include)
-  target_link_libraries(sh4 PRIVATE SDL2 EGL glapi drm_nouveau stdc++ pthread m)
-  nx_generate_nacp(sh4.nacp NAME "Silent Hill 4" AUTHOR "sh4-nx" VERSION "0.01")
-  # icon.jpg (256x256, not in the repository: make it from your own copy) becomes the NRO's icon, which a
-  # home menu forwarder made from the NRO shows too.
-  if(EXISTS ${CMAKE_SOURCE_DIR}/icon.jpg)
-    nx_create_nro(sh4 OUTPUT sh4-nx.nro NACP sh4.nacp ICON ${CMAKE_SOURCE_DIR}/icon.jpg)
-  else()
-    nx_create_nro(sh4 OUTPUT sh4-nx.nro NACP sh4.nacp NOICON)
-  endif()
-else()
-  # GL is loaded at run time through SDL (src/d3d8/gl.c), so nothing links libGL.
-  find_package(SDL2 REQUIRED)
-  target_link_libraries(sh4 PRIVATE SDL2::SDL2 m pthread)
+if(COMMAND xsdk_add_xex)
+    xsdk_add_xex(sh4-x360)
 endif()

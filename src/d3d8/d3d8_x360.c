@@ -1,0 +1,3317 @@
+/* Direct3D 8 on Xbox 360 Xenos (xenosworks/xsdk):
+ * 完整实现 IDirect3D8 / IDirect3DDevice8 / 纹理上传（含原生 B8G8R8A8 与 DXT1/3/5）/
+ * CPU vs_1_1 顶点求值 + Xenos 通用 VS/PS 硬件光栅化 + 双缓冲写合并顶点/索引环形缓冲 +
+ * eDRAM Resolve 与 VdSwap 呈现管线（兼容实机与 macXenos）。 */
+#ifdef __XBOX360__
+#include "../runtime/rt.h"
+#include "sh4-x360_shaders.h"
+#include <xsdk/gpu.h>
+#include <xsdk/kernel.h>
+#include <xsdk/present.h>
+#include <xsdk/shader.h>
+#include <xsdk/texture.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+extern uint32_t rt_res_w, rt_res_h;
+
+enum {
+    D3DERR_INVALIDCALL = 0x8876086Cu,
+    D3DERR_NOTAVAILABLE = 0x8876086Au,
+    D3DERR_NOTFOUND = 0x88760870u,
+    E_NOINTERFACE = 0x80004002u,
+};
+
+/* D3DFORMAT */
+enum {
+    FMT_R8G8B8 = 20, FMT_A8R8G8B8 = 21, FMT_X8R8G8B8 = 22, FMT_R5G6B5 = 23, FMT_X1R5G5B5 = 24,
+    FMT_A1R5G5B5 = 25, FMT_A4R4G4B4 = 26, FMT_A8 = 28, FMT_X4R4G4B4 = 30, FMT_P8 = 41, FMT_L8 = 50,
+    FMT_A8L8 = 51, FMT_A4L4 = 52, FMT_V8U8 = 60, FMT_D16_LOCKABLE = 70, FMT_D32 = 71, FMT_D15S1 = 73,
+    FMT_D24S8 = 75, FMT_D24X8 = 77, FMT_D24X4S4 = 79, FMT_D16 = 80, FMT_VERTEXDATA = 100, FMT_INDEX16 = 101,
+    FMT_INDEX32 = 102,
+    FMT_DXT1 = 0x31545844, FMT_DXT2 = 0x32545844, FMT_DXT3 = 0x33545844,
+    FMT_DXT4 = 0x34545844, FMT_DXT5 = 0x35545844,
+};
+
+enum { RES_TEXTURE = 1, RES_CUBE, RES_SURFACE, RES_VB, RES_IB };
+#define RS_COUNT 256
+#define TSS_COUNT 32
+#define MAX_STAGES 8
+#define MAX_RES (1u << 16)
+
+typedef struct XRes {
+    int kind;
+    uint32_t obj;
+    int refs;
+    uint32_t fmt, usage, pool;
+    uint32_t w, h, levels;
+    uint32_t pitch, size;
+    uint32_t mem;           /* 访客影子内存 */
+    int mem_shared;
+    int dirty;
+    uint32_t pal_gen;
+    uint32_t last_used_frame;
+    int is_rt, is_depth;
+    struct XRes *parent;
+    int level, face;
+    uint32_t surf[6][14];
+    /* Xenos GPU 纹理对象 */
+    XsdkTexture gpu_tex;
+    int gpu_ready;
+} XRes;
+
+typedef struct {
+    float f[4];
+} __attribute__((aligned(16))) Vec4;
+
+typedef struct {
+    float vsc[96][4] __attribute__((aligned(16)));
+    float psc[8][4] __attribute__((aligned(16)));
+    uint32_t obj;
+    uint32_t rs[RS_COUNT];
+    uint32_t tss[MAX_STAGES][TSS_COUNT];
+    float world[4][16], view[16], proj[16], texm[MAX_STAGES][16];
+    float vp_x, vp_y, vp_w, vp_h, vp_minz, vp_maxz;
+    uint32_t tex[MAX_STAGES];
+    uint32_t stream[16], stride[16];
+    uint32_t ib, base_vertex;
+    uint32_t vs, ps;
+    uint32_t rt, ds, backbuffer, autodepth;
+    uint32_t bb_w, bb_h;
+    uint32_t palette[256][256];
+    uint32_t cur_palette;
+    uint32_t pal_gen;
+    float material[17];
+    uint32_t light_raw[8][26];
+    int light_on[8];
+} XDev;
+
+static uint32_t d3d_obj;
+static XDev *xdev;
+static XRes *res_table[MAX_RES];
+static XRes *video_texs[8];
+static uint32_t next_res_slot = 1;
+static uint32_t vt_tex, vt_cube, vt_surf, vt_vb, vt_ib;
+
+void d3d8_mark_video_textures_dirty(void) {
+    for (int i = 0; i < 8; i++)
+        if (video_texs[i]) video_texs[i]->dirty = 1;
+}
+
+/* ---- 顶点着色器结构 ---- */
+typedef struct {
+    int stream, off, type;
+} XVsIn;
+
+typedef struct {
+    uint8_t op, n_src, dst_slot, dst_mask; /* dst_slot: 0..11=r, 12=oPos, 13=oD0, 14=oT0, 15=a0 */
+    uint8_t src_type[3], src_swz[3], src_mode[3], src_rel[3];
+    uint16_t src_idx[3];
+} XVsInst;
+
+typedef struct {
+    int used, has_func, has_consts;
+    XVsIn in[16];
+    uint8_t active_regs[16];
+    int n_active_in;
+    int max_r;
+    int max_c;
+    float consts[96][4];
+    uint8_t const_set[96];
+    XVsInst *insts;
+    int n_insts;
+    int pos_off, pos_type;
+    int diff_off;
+    int tex_off;
+} XVS;
+
+static XVS vs_table[1024];
+#define VS_BASE 0xF0000001u
+
+static XVS *vs_of(uint32_t h) {
+    return (h >= VS_BASE && h - VS_BASE < 1024 && vs_table[h - VS_BASE].used) ? &vs_table[h - VS_BASE] : NULL;
+}
+
+/* 像素着色器分类（识别 SH4 玻璃/反光/窗口半透明覆盖层使用的 c0.w 常量透明着色器） */
+enum { PS_DEFAULT = 0, PS_CONST_ALPHA = 1, PS_MUL_CONST_ALPHA = 2 };
+static uint8_t ps_kind[256];
+static uint32_t ps_seq = 1;
+
+/* ---- Xenos GPU 全局状态 ---- */
+typedef struct {
+    float x, y, z, w;
+    float r, g, b, a;
+    float u, v;
+} X360Vtx;
+
+static const XsdkVertexElement x360_vtx_layout[] = {
+    { .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0 },
+    { .usage = XSDK_USAGE_COLOR,    .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 16 },
+    { .usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 32 },
+};
+
+static int xenos_ready = 0;
+static int xenos_headless = 0;
+static int emu_present = 0;
+static volatile uint32_t *emu_fb[2];
+static uint32_t emu_fb_addr[2];
+static uint32_t emu_fb_idx = 0;
+/* xsdk 内部导出的 VdSwap 与 band resolve 封装 */
+extern bool xsdk_gpu_swap(volatile const uint32_t *front_buffer, uint32_t width, uint32_t height, void *shown);
+extern void xsdk_gpu_resolve_band(uint32_t target, const XsdkTexture *texture, const float clear_rgba[4],
+                                  uint32_t top, uint32_t rows, bool clear_color, bool clear_depth);
+static uint32_t disp_w = 1280, disp_h = 720;
+static uint32_t cur_rt_w = 1280, cur_rt_h = 720;
+static int cur_rt_no_depth = 0;
+static int target_bound = 0;
+static int rt_dirty = 0;
+static int bb_dirty_in_edram = 0;
+static int bb_saved = 0;
+static int bb_backup_ready = 0;
+static int dbg_draw_extra_frame = -1;
+static uint32_t last_clear_argb = 0xFF000000u;
+
+static XsdkShader sh_vs, sh_ps;
+static XsdkTexture white_tex;
+static XsdkTexture bb_backup_tex;
+static XsdkSamplerState point_clamp_sampler;
+
+/* 双缓冲 GPU 顶点/索引环形缓冲（2 × 6 MB，每帧按 fence 同步切换，零停顿） */
+#define XENOS_SCRATCH_HALF (6u << 20)
+static volatile uint32_t *scratch_mem[2];
+static uint32_t scratch_addr[2];
+static uint32_t scratch_pos = 0;
+static uint32_t cur_bank = 0;
+static uint32_t bank_fence[2];
+
+static uint16_t gamma_ramp[3][256];
+static float gamma_boost = 0.0f;
+
+/* 状态缓存：避免每帧数百次 draw 中重复下发相同的 PM4 状态包 */
+typedef struct {
+    uint8_t shaders_bound;
+    uint8_t vp_valid, depth_valid, blend_valid, raster_valid, mvp_valid, ps_params_valid, tex_valid;
+    float vpx, vpy, vpw, vph, zmin, zmax;
+    XsdkDepthStencilState depth;
+    XsdkBlendState blend;
+    XsdkRasterState raster;
+    float mvp[16];
+    float ps_params[4];
+    uint32_t tex_addr;
+    uint32_t tex_fetch0, tex_fetch3, tex_fetch4;
+    uint32_t samp_u, samp_v, samp_filter;
+} XenosCache;
+static XenosCache xcache;
+static inline void xcache_invalidate(void) { memset(&xcache, 0, sizeof xcache); }
+
+/* 延迟释放 GPU 纹理队列：等该帧 bank_fence 完成后再释放显存 */
+#define TEX_FREE_CAP 256
+static XsdkTexture pending_tex_free[2][TEX_FREE_CAP];
+static int pending_tex_free_n[2];
+
+static int frame_draws;
+static uint32_t frame_vs_verts, frame_tex_uploads, frame_scratch_wraps;
+static uint64_t frame_vs_insts;
+
+/* 索引绘制顶点压缩表 */
+static uint16_t vtx_gen[65536];
+static uint16_t vtx_remap[65536];
+static uint16_t vtx_src_list[65536];
+static uint16_t remap_ib16[65536];
+static uint16_t cur_vtx_gen;
+
+static void drain_tex_free_bank(uint32_t bank) {
+    bank &= 1u;
+    int n = pending_tex_free_n[bank];
+    for (int i = 0; i < n; i++) {
+        xsdk_texture_free(&pending_tex_free[bank][i]);
+    }
+    pending_tex_free_n[bank] = 0;
+}
+
+static void defer_tex_free(const XsdkTexture *tex) {
+    if (!tex || !tex->texels) return;
+    uint32_t bank = cur_bank & 1u;
+    if (pending_tex_free_n[bank] >= TEX_FREE_CAP) {
+        if (xenos_ready) xsdk_gpu_wait(xsdk_gpu_fence(), 2000);
+        drain_tex_free_bank(0);
+        drain_tex_free_bank(1);
+    }
+    pending_tex_free[bank][pending_tex_free_n[bank]++] = *tex;
+}
+
+/* 使用 volatile 32-bit 存储写入写合并 GPU 内存并失效 GPU 缓存 */
+static void write_gpu_words(volatile uint32_t *dst, const void *src, uint32_t size_bytes) {
+    const uint8_t *s = (const uint8_t *)src;
+    uint32_t words = (size_bytes + 3u) >> 2;
+    uint32_t full = size_bytes >> 2;
+    for (uint32_t i = 0; i < full; i++) {
+        uint32_t w;
+        memcpy(&w, s + i * 4u, 4);
+        dst[i] = w;
+    }
+    if (size_bytes & 3u) {
+        uint32_t tail = 0;
+        memcpy(&tail, s + full * 4u, size_bytes & 3u);
+        dst[full] = tail;
+    }
+    xsdk_gpu_invalidate(xsdk_gpu_address(dst), words * 4u);
+}
+
+static volatile uint32_t *xenos_scratch_alloc(uint32_t bytes, uint32_t *out_addr) {
+    bytes = (bytes + 15u) & ~15u;
+    if (!bytes) bytes = 16u;
+    if (scratch_pos + bytes > XENOS_SCRATCH_HALF) {
+        xsdk_gpu_wait(xsdk_gpu_fence(), 2000);
+        scratch_pos = 0;
+        frame_scratch_wraps++;
+    }
+    uint32_t bank = cur_bank & 1u;
+    volatile uint32_t *p = scratch_mem[bank] + (scratch_pos >> 2);
+    *out_addr = scratch_addr[bank] + scratch_pos;
+    scratch_pos += bytes;
+    return p;
+}
+
+static void xenos_init_once(void) {
+    if (xenos_ready || xenos_headless) return;
+    NTSTATUS st = xsdk_gpu_open();
+    if (!NT_SUCCESS(st)) {
+        rt_log("x360 xenos: xsdk_gpu_open failed 0x%08X -> falling back to headless", (unsigned)st);
+        xenos_headless = 1;
+        return;
+    }
+    st = xsdk_shader_load(&sh_vs, sh4_x360_vert.container, sh4_x360_vert.container_bytes);
+    if (NT_SUCCESS(st))
+        st = xsdk_shader_load(&sh_ps, sh4_x360_frag.container, sh4_x360_frag.container_bytes);
+    if (NT_SUCCESS(st))
+        st = xsdk_shader_set_vertex_layout(
+            &sh_vs, x360_vtx_layout,
+            (uint32_t)(sizeof x360_vtx_layout / sizeof x360_vtx_layout[0]),
+            (const uint32_t[]){ (uint32_t)sizeof(X360Vtx) });
+    if (!NT_SUCCESS(st)) {
+        rt_log("x360 xenos: shader load/layout failed 0x%08X -> headless", (unsigned)st);
+        xsdk_gpu_close();
+        xenos_headless = 1;
+        return;
+    }
+
+    st = xsdk_texture_create(&white_tex, XSDK_FORMAT_A8R8G8B8, 1, 1, 1, false);
+    if (NT_SUCCESS(st)) {
+        uint32_t white_px = 0xFFFFFFFFu;
+        xsdk_texture_upload(&white_tex, 0, &white_px, 4);
+        xsdk_gpu_invalidate(white_tex.address, white_tex.size_bytes);
+    }
+    const XsdkSampler psamp = {
+        .mag_filter = XSDK_FILTER_POINT,
+        .min_filter = XSDK_FILTER_POINT,
+        .mip_filter = XSDK_FILTER_POINT,
+        .address_u = XSDK_ADDRESS_CLAMP,
+        .address_v = XSDK_ADDRESS_CLAMP,
+    };
+    xsdk_texture_sampler_state(&point_clamp_sampler, &psamp);
+
+    for (int i = 0; i < 2; i++) {
+        scratch_mem[i] = xsdk_gpu_alloc(XENOS_SCRATCH_HALF);
+        if (!scratch_mem[i]) {
+            rt_log("x360 xenos: scratch alloc failed -> headless");
+            xsdk_gpu_close();
+            xenos_headless = 1;
+            return;
+        }
+        scratch_addr[i] = xsdk_gpu_address(scratch_mem[i]);
+        bank_fence[i] = 0;
+    }
+
+    uint32_t pw = 0, ph = 0;
+    st = xsdk_present_open(XSDK_DISPLAY_720P, 3, 1, &pw, &ph);
+    if (!NT_SUCCESS(st)) {
+        /* Xenia / macXenos 无硬件显示控制器，xsdk_display_open 会超时或返回不支持；回退到直接 VdSwap 呈递 */
+        uint32_t fb_bytes = xsdk_gpu_resolve_bytes(1280, 720);
+        emu_fb[0] = xsdk_gpu_alloc(fb_bytes);
+        emu_fb[1] = xsdk_gpu_alloc(fb_bytes);
+        if (emu_fb[0] && emu_fb[1]) {
+            emu_fb_addr[0] = xsdk_gpu_address(emu_fb[0]);
+            emu_fb_addr[1] = xsdk_gpu_address(emu_fb[1]);
+            emu_present = 1;
+            pw = 1280;
+            ph = 720;
+            rt_log("x360 xenos: xsdk_present_open=0x%08X -> fallback VdSwap 1280x720", (unsigned)st);
+        } else {
+            if (emu_fb[0]) xsdk_gpu_free(emu_fb[0]);
+            if (emu_fb[1]) xsdk_gpu_free(emu_fb[1]);
+            emu_fb[0] = emu_fb[1] = NULL;
+            rt_log("x360 xenos: xsdk_present_open failed 0x%08X -> headless", (unsigned)st);
+            xsdk_gpu_close();
+            xenos_headless = 1;
+            return;
+        }
+    }
+    disp_w = pw ? pw : 1280;
+    disp_h = ph ? ph : 720;
+    cur_rt_w = disp_w;
+    cur_rt_h = disp_h;
+    bb_backup_ready = NT_SUCCESS(xsdk_texture_create(&bb_backup_tex, XSDK_FORMAT_A8R8G8B8, disp_w, disp_h, 1, true)) ? 1 : 0;
+
+    for (int i = 0; i < 256; i++) {
+        uint16_t v = (uint16_t)(i * 257);
+        gamma_ramp[0][i] = gamma_ramp[1][i] = gamma_ramp[2][i] = v;
+    }
+
+    xenos_ready = 1;
+    target_bound = 0;
+    rt_dirty = 0;
+    bb_dirty_in_edram = 0;
+    bb_saved = 0;
+    xcache_invalidate();
+    rt_log("x360 xenos: initialized %ux%u scratch0=%08X scratch1=%08X bb_bak=%d",
+           disp_w, disp_h, scratch_addr[0], scratch_addr[1], bb_backup_ready);
+}
+
+static XRes *res_of(uint32_t obj);
+static void xenos_blit_tex(const XsdkTexture *tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+
+static int xenos_rt_clobbers_bb(const XRes *rtp) {
+    if (!rtp) return 0;
+    uint32_t w = rtp->gpu_tex.pitch ? rtp->gpu_tex.pitch : rtp->w;
+    uint32_t h = rtp->gpu_tex.height ? rtp->gpu_tex.height : rtp->h;
+    if (!w) w = disp_w;
+    if (!h) h = disp_h;
+    uint32_t rt_tiles = xsdk_gpu_target_tiles(w, h);
+    while (h > 32u && rt_tiles > XSDK_EDRAM_TILES) {
+        h = (h > disp_h) ? disp_h : (h >> 1);
+        rt_tiles = xsdk_gpu_target_tiles(w, h);
+    }
+    uint32_t bb_tiles = xsdk_gpu_target_tiles(disp_w, disp_h);
+    return (bb_tiles * 2u + rt_tiles > XSDK_EDRAM_TILES) ? 1 : 0;
+}
+
+static void xenos_restore_bb_if_saved(void) {
+    if (!bb_saved || !bb_backup_ready || !xenos_ready) return;
+    bb_saved = 0;
+    xenos_blit_tex(&bb_backup_tex, 0, 0, disp_w, disp_h);
+    bb_dirty_in_edram = 1;
+    static int dbg_bbr = 0;
+    if (dbg_bbr < 10) {
+        dbg_bbr++;
+        rt_log("DBG BB_RESTORE#%d f=%d", dbg_bbr, rt_frame);
+    }
+}
+
+static void xenos_ensure_target(void) {
+    if (!xenos_ready || target_bound) return;
+    XRes *rt = xdev ? res_of(xdev->rt) : NULL;
+    XRes *rtp = (rt && rt->parent && rt->parent->gpu_ready) ? rt->parent : NULL;
+    cur_rt_no_depth = 0;
+    if (rtp) {
+        uint32_t w = rtp->gpu_tex.pitch ? rtp->gpu_tex.pitch : rtp->w;
+        uint32_t h = rtp->gpu_tex.height ? rtp->gpu_tex.height : rtp->h;
+        if (!w) w = disp_w;
+        if (!h) h = disp_h;
+        uint32_t rt_tiles = xsdk_gpu_target_tiles(w, h);
+        while (h > 32u && rt_tiles > XSDK_EDRAM_TILES) {
+            h = (h > disp_h) ? disp_h : (h >> 1);
+            rt_tiles = xsdk_gpu_target_tiles(w, h);
+        }
+        cur_rt_w = (rtp->w && rtp->w <= w) ? rtp->w : w;
+        cur_rt_h = h;
+        uint32_t bb_tiles = xsdk_gpu_target_tiles(disp_w, disp_h);
+        int mode = 0;
+        if (bb_tiles * 2u + rt_tiles * 2u <= XSDK_EDRAM_TILES) {
+            xsdk_gpu_set_target_at(w, h, bb_tiles * 2u, bb_tiles * 2u + rt_tiles);
+            mode = 1;
+        } else if (bb_tiles * 2u + rt_tiles <= XSDK_EDRAM_TILES) {
+            xsdk_gpu_set_target_at(w, h, bb_tiles * 2u, 0);
+            mode = 2;
+        } else if (rt_tiles * 2u <= XSDK_EDRAM_TILES) {
+            xsdk_gpu_set_target(w, h);
+            mode = 3;
+        } else {
+            xsdk_gpu_set_target_at(w, h, 0, 0);
+            cur_rt_no_depth = 1;
+            mode = 4;
+        }
+        static int dbg_lrt = 0;
+        if (rt_tiles > 304u && dbg_lrt < 12) {
+            dbg_lrt++;
+            rt_log("DBG LARGE_RT#%d f=%d tex=%08X orig=%ux%u surf=%ux%u tiles=%u mode=%d",
+                   dbg_lrt, rt_frame, rtp->gpu_tex.address, rtp->w, rtp->h, w, h, rt_tiles, mode);
+        }
+    } else {
+        cur_rt_w = disp_w;
+        cur_rt_h = disp_h;
+        xsdk_gpu_set_target(disp_w, disp_h);
+    }
+    target_bound = 1;
+    xcache_invalidate();
+    if (!rtp && bb_saved) xenos_restore_bb_if_saved();
+}
+
+static void xenos_ensure_shaders(void) {
+    if (xcache.shaders_bound) return;
+    xsdk_gpu_set_shaders(&sh_vs, &sh_ps);
+    xsdk_built_shader_set_literals(&sh4_x360_vert);
+    xsdk_built_shader_set_literals(&sh4_x360_frag);
+    xcache.shaders_bound = 1;
+}
+
+static void xenos_flush_offscreen_rt(void) {
+    if (!xenos_ready || !target_bound || !rt_dirty || !xdev) return;
+    XRes *rt = res_of(xdev->rt);
+    XRes *rtp = (rt && rt->parent && (rt->parent->usage & 1) && rt->parent->gpu_ready) ? rt->parent : NULL;
+    if (rtp) {
+        static int dbg_fl = 0;
+        if (dbg_fl < 10) {
+            dbg_fl++;
+            rt_log("DBG FLUSH_RT#%d f=%d tex=%08X %ux%u (surf_h=%u)",
+                   dbg_fl, rt_frame, rtp->gpu_tex.address, rtp->w, rtp->h, cur_rt_h);
+        }
+        if (cur_rt_h < rtp->gpu_tex.height) {
+            static const float zero_rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            xsdk_gpu_resolve_band(0, &rtp->gpu_tex, zero_rgba, 0, cur_rt_h, false, false);
+        } else {
+            xsdk_gpu_set_resolve_clears(false, false);
+            xsdk_gpu_resolve_texture(&rtp->gpu_tex, 0);
+            xsdk_gpu_set_resolve_clears(true, true);
+        }
+        target_bound = 0;
+        xcache_invalidate();
+    }
+    rt_dirty = 0;
+}
+
+/* ---- 格式与资源辅助 ---- */
+static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+static inline uint16_t rd_u16le(const uint8_t *p) {
+    uint16_t v; memcpy(&v, p, 2);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap16(v);
+#endif
+    return v;
+}
+static inline uint32_t rd_u32le(const uint8_t *p) {
+    uint32_t v; memcpy(&v, p, 4);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+static inline float rd_f32le(const uint8_t *p) {
+    uint32_t u = rd_u32le(p);
+    float f; memcpy(&f, &u, 4);
+    return f;
+}
+
+static void fmt_metrics(uint32_t fmt, int *bpp, int *block) {
+    *bpp = 4; *block = 0;
+    switch (fmt) {
+    case FMT_A8R8G8B8: case FMT_X8R8G8B8: case FMT_D24S8: case FMT_D24X8: case FMT_D24X4S4: case FMT_D32:
+        *bpp = 4; break;
+    case FMT_R5G6B5: case FMT_X1R5G5B5: case FMT_A1R5G5B5: case FMT_A4R4G4B4: case FMT_X4R4G4B4:
+    case FMT_A8L8: case FMT_V8U8: case FMT_D16: case FMT_D16_LOCKABLE: case FMT_D15S1:
+        *bpp = 2; break;
+    case FMT_A8: case FMT_L8: case FMT_P8:
+        *bpp = 1; break;
+    case FMT_DXT1:
+        *bpp = 0; *block = 8; break;
+    case FMT_DXT2: case FMT_DXT3: case FMT_DXT4: case FMT_DXT5:
+        *bpp = 0; *block = 16; break;
+    default:
+        *bpp = 4; break;
+    }
+}
+
+static int is_depth_fmt(uint32_t f) { return f >= FMT_D16_LOCKABLE && f <= FMT_D16; }
+
+static void level_size(uint32_t fmt, uint32_t w, uint32_t h, uint32_t *pitch, uint32_t *size) {
+    int bpp, block;
+    fmt_metrics(fmt, &bpp, &block);
+    if (block) {
+        *pitch = ((w + 3) / 4) * (uint32_t)block;
+        *size = *pitch * ((h + 3) / 4);
+    } else {
+        *pitch = w * (uint32_t)bpp;
+        *size = *pitch * h;
+    }
+    if (*size == 0) *size = 16;
+}
+
+static uint32_t xsdk_fmt_for_d3d(uint32_t fmt) {
+    switch (fmt) {
+    case FMT_A8R8G8B8: case FMT_X8R8G8B8: return XSDK_FORMAT_B8G8R8A8;
+    case FMT_P8:                          return XSDK_FORMAT_A8R8G8B8;
+    case FMT_R5G6B5:                      return XSDK_FORMAT_R5G6B5;
+    case FMT_A1R5G5B5: case FMT_X1R5G5B5: return XSDK_FORMAT_A1R5G5B5;
+    case FMT_A4R4G4B4: case FMT_X4R4G4B4: return XSDK_FORMAT_A4R4G4B4;
+    case FMT_L8: case FMT_A8:             return XSDK_FORMAT_R8;
+    case FMT_A8L8:                        return XSDK_FORMAT_R8G8;
+    case FMT_DXT1:                        return XSDK_FORMAT_DXT1;
+    case FMT_DXT2: case FMT_DXT3:         return XSDK_FORMAT_DXT3;
+    case FMT_DXT4: case FMT_DXT5:         return XSDK_FORMAT_DXT5;
+    default:                              return XSDK_FORMAT_B8G8R8A8;
+    }
+}
+
+static void apply_base_swizzle(XsdkTexture *tex, uint32_t fmt) {
+    switch (fmt) {
+    case FMT_X8R8G8B8: case FMT_X1R5G5B5: case FMT_X4R4G4B4: {
+        const uint32_t sw[4] = {XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN, XSDK_CHANNEL_BLUE, XSDK_CHANNEL_ONE};
+        xsdk_texture_swizzle(tex, sw);
+        break;
+    }
+    case FMT_L8: {
+        const uint32_t sw[4] = {XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_ONE};
+        xsdk_texture_swizzle(tex, sw);
+        break;
+    }
+    case FMT_A8: {
+        const uint32_t sw[4] = {XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_RED};
+        xsdk_texture_swizzle(tex, sw);
+        break;
+    }
+    case FMT_A8L8: {
+        const uint32_t sw[4] = {XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN};
+        xsdk_texture_swizzle(tex, sw);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static XRes *res_of(uint32_t obj) {
+    if (!obj) return NULL;
+    uint32_t slot = MEM32(obj + 4);
+    XRes *r = slot < MAX_RES ? res_table[slot] : NULL;
+    return (r && r->obj == obj) ? r : NULL;
+}
+
+static XRes *new_res(int kind, uint32_t vtable) {
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < MAX_RES && !slot; i++) {
+        uint32_t s = (next_res_slot + i) & 0xFFFFu;
+        if (s && !res_table[s]) slot = s;
+    }
+    if (!slot) rt_fatal("x360 d3d8: too many resources");
+    next_res_slot = slot + 1;
+    XRes *r = calloc(1, sizeof *r);
+    r->kind = kind;
+    r->refs = 1;
+    r->obj = com_new(vtable, 16);
+    MEM32_W(r->obj + 4, slot);
+    res_table[slot] = r;
+    return r;
+}
+
+static void free_res(XRes *r) {
+    if (!r) return;
+    for (int f = 0; f < 6; f++)
+        for (int l = 0; l < 14; l++)
+            if (r->surf[f][l]) {
+                XRes *s = res_of(r->surf[f][l]);
+                r->surf[f][l] = 0;
+                if (s) free_res(s);
+            }
+    if (r->mem && !r->mem_shared) gfree(r->mem);
+    if (r->gpu_ready && !r->parent) {
+        defer_tex_free(&r->gpu_tex);
+        r->gpu_ready = 0;
+    }
+    for (int i = 0; i < 8; i++)
+        if (video_texs[i] == r) video_texs[i] = NULL;
+    uint32_t slot = MEM32(r->obj + 4);
+    if (slot < MAX_RES && res_table[slot] == r) res_table[slot] = NULL;
+    gfree(r->obj);
+    free(r);
+}
+
+static void res_addref(uint32_t obj) {
+    XRes *r = res_of(obj);
+    if (!r) return;
+    if (r->parent) r = r->parent;
+    r->refs++;
+}
+
+static void res_release(uint32_t obj) {
+    XRes *r = res_of(obj);
+    if (!r) return;
+    if (r->parent) r = r->parent;
+    if (--r->refs <= 0) free_res(r);
+}
+
+static uint32_t res_surface(uint32_t w, uint32_t h, uint32_t fmt, int is_rt, int is_depth) {
+    XRes *r = new_res(RES_SURFACE, vt_surf);
+    r->fmt = fmt;
+    r->w = w ? w : 1;
+    r->h = h ? h : 1;
+    r->is_rt = is_rt;
+    r->is_depth = is_depth || is_depth_fmt(fmt);
+    level_size(fmt, r->w, r->h, &r->pitch, &r->size);
+    /* >= 4 MB 的大 ImageSurface (如 4096x4096 = 64 MB) 延迟到 LockRect/CPU CopyRects 时再分配，避免空占并碎片化 256 MB 访客堆 */
+    if (!r->is_rt && !r->is_depth && r->size < (4u << 20)) r->mem = galloc(r->size);
+    return r->obj;
+}
+
+static uint32_t res_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool, int cube) {
+    if (!w) w = 1;
+    if (!h) h = 1;
+    uint32_t max = 1;
+    while ((w >> max) || (h >> max)) max++;
+    if (!levels || levels > max) levels = max;
+    if (levels > 14) levels = 14;
+    XRes *t = new_res(cube ? RES_CUBE : RES_TEXTURE, cube ? vt_cube : vt_tex);
+    t->fmt = fmt;
+    t->usage = usage;
+    t->pool = pool;
+    t->w = w;
+    t->h = h;
+    t->levels = levels;
+    t->is_rt = (usage & 1) != 0;
+    t->is_depth = ((usage & 2) != 0) || is_depth_fmt(fmt);
+    level_size(fmt, w, h, &t->pitch, &t->size);
+    if (!t->is_rt && !t->is_depth) {
+        t->mem = galloc(t->size);
+        t->dirty = 1;
+        if (w == 640 && h == 480 && (fmt == FMT_X8R8G8B8 || fmt == FMT_A8R8G8B8)) {
+            for (int i = 0; i < 8; i++) {
+                if (!video_texs[i]) { video_texs[i] = t; break; }
+            }
+        }
+    } else if (t->is_rt && xenos_ready) {
+        if (NT_SUCCESS(xsdk_texture_create(&t->gpu_tex, XSDK_FORMAT_A8R8G8B8, w, h, 1, true))) {
+            xsdk_texture_base_at_corner(&t->gpu_tex);
+            t->gpu_ready = 1;
+        }
+    }
+    return t->obj;
+}
+
+static uint32_t res_buffer(int kind, uint32_t size, uint32_t usage, uint32_t fmt_or_fvf, uint32_t pool) {
+    XRes *b = new_res(kind, kind == RES_VB ? vt_vb : vt_ib);
+    b->size = size ? size : 16;
+    b->usage = usage;
+    b->fmt = fmt_or_fvf;
+    b->pool = pool;
+    b->mem = galloc(b->size);
+    return b->obj;
+}
+
+static XRes *tex_level_surf(XRes *t, uint32_t face, uint32_t l) {
+    if (!t || face >= 6 || l >= 14) return NULL;
+    if (!t->surf[face][l]) {
+        uint32_t lw = t->w >> l; if (!lw) lw = 1;
+        uint32_t lh = t->h >> l; if (!lh) lh = 1;
+        XRes *sr;
+        if (face == 0 && l == 0 && !t->is_rt && !t->is_depth) {
+            sr = new_res(RES_SURFACE, vt_surf);
+            sr->w = t->w; sr->h = t->h; sr->fmt = t->fmt;
+            sr->pitch = t->pitch; sr->size = t->size; sr->mem = t->mem;
+            sr->mem_shared = 1;
+        } else {
+            uint32_t s = res_surface(lw, lh, t->fmt, t->is_rt, t->is_depth);
+            sr = res_of(s);
+        }
+        sr->parent = t; sr->face = (int)face; sr->level = (int)l;
+        t->surf[face][l] = sr->obj;
+    }
+    return res_of(t->surf[face][l]);
+}
+
+static uint8_t *tex_stage_buf = NULL;
+static uint32_t tex_stage_cap = 0;
+
+static uint8_t *ensure_stage_buf(uint32_t bytes) {
+    if (bytes <= tex_stage_cap && tex_stage_buf) return tex_stage_buf;
+    uint8_t *nb = (uint8_t *)realloc(tex_stage_buf, bytes);
+    if (!nb) return NULL;
+    tex_stage_buf = nb;
+    tex_stage_cap = bytes;
+    return tex_stage_buf;
+}
+
+static int tex_upload_if_dirty(XRes *t) {
+    if (!xenos_ready || !t || !t->mem) return 0;
+    if (t->gpu_ready && !t->dirty && !(t->fmt == FMT_P8 && t->pal_gen != xdev->pal_gen)) return 0;
+
+    uint32_t xfmt = xsdk_fmt_for_d3d(t->fmt);
+    if (!t->gpu_ready) {
+        NTSTATUS st = xsdk_texture_create(&t->gpu_tex, xfmt, t->w, t->h, 1, true);
+        if (!NT_SUCCESS(st)) return 0;
+        apply_base_swizzle(&t->gpu_tex, t->fmt);
+        t->gpu_ready = 1;
+    } else if (t->last_used_frame + 1u >= (uint32_t)rt_frame) {
+        /* 防止 GPU 仍在采样该纹理时原地覆盖 */
+        xsdk_gpu_wait(xsdk_gpu_fence(), 2000);
+    }
+
+    const uint8_t *src = (const uint8_t *)GPTR(t->mem);
+    int bpp, block;
+    fmt_metrics(t->fmt, &bpp, &block);
+
+    if (t->fmt == FMT_A8R8G8B8 || t->fmt == FMT_X8R8G8B8 || t->fmt == FMT_L8 || t->fmt == FMT_A8 || t->fmt == FMT_A8L8) {
+        /* 字节级格式（含 B8G8R8A8）与访客小端字节排布完全一致，零拷贝直传 */
+        xsdk_texture_upload(&t->gpu_tex, 0, src, t->pitch);
+    } else if (t->fmt == FMT_P8) {
+        uint32_t row_bytes = t->w * 4u;
+        uint32_t total = row_bytes * t->h;
+        uint32_t *dst = (uint32_t *)ensure_stage_buf(total);
+        if (!dst) return 0;
+        const uint32_t *pal = xdev->palette[xdev->cur_palette & 0xFFu];
+        for (uint32_t y = 0; y < t->h; y++) {
+            const uint8_t *srow = src + y * t->pitch;
+            uint32_t *drow = dst + y * t->w;
+            for (uint32_t x = 0; x < t->w; x++) {
+                uint32_t c = pal[srow[x]]; /* 访客 PALETTEENTRY (R,G,B,A 小端 u32) -> 0xAARRGGBB */
+                drow[x] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+            }
+        }
+        xsdk_texture_upload(&t->gpu_tex, 0, dst, row_bytes);
+    } else if (block || bpp == 2) {
+        /* 16-bit 像素与 DXT 16-bit word：访客为小端，需按 16-bit 翻转到 PPC 大端后再上传 */
+        uint16_t *dst = (uint16_t *)ensure_stage_buf(t->size);
+        if (!dst) return 0;
+        const uint16_t *s16 = (const uint16_t *)src;
+        uint32_t cnt = t->size >> 1;
+        for (uint32_t i = 0; i < cnt; i++) dst[i] = __builtin_bswap16(s16[i]);
+        xsdk_texture_upload(&t->gpu_tex, 0, dst, t->pitch);
+    } else {
+        xsdk_texture_upload(&t->gpu_tex, 0, src, t->pitch);
+    }
+
+    xsdk_gpu_invalidate(t->gpu_tex.address, t->gpu_tex.size_bytes);
+    t->dirty = 0;
+    t->pal_gen = xdev->pal_gen;
+    frame_tex_uploads++;
+    {
+        static int dbg_tex_n = 0;
+        if (dbg_tex_n < 15) {
+            dbg_tex_n++;
+            rt_log("DBG TEX#%d f=%d %ux%u d3dfmt=%u xfmt=%u addr=%08X f0=%08X f1=%08X f3=%08X src0=%08X",
+                   dbg_tex_n, rt_frame, t->w, t->h, t->fmt, xfmt, t->gpu_tex.address,
+                   t->gpu_tex.fetch[0], t->gpu_tex.fetch[1], t->gpu_tex.fetch[3], rd_u32le(src));
+        }
+    }
+    return 1;
+}
+
+/* ---- Resource COM methods ---- */
+#define XRES (res_of(THIS))
+
+METHOD(r_QueryInterface, 3) { MEM32_W(ARG(2), THIS); return 0; }
+METHOD(r_AddRef, 1) {
+    XRes *r = XRES;
+    if (!r) return 1;
+    res_addref(THIS);
+    return (uint32_t)(r->parent ? r->parent->refs : r->refs);
+}
+METHOD(r_Release, 1) {
+    XRes *r = XRES;
+    if (!r) return 0;
+    XRes *top = r->parent ? r->parent : r;
+    uint32_t left = top->refs > 0 ? (uint32_t)(top->refs - 1) : 0;
+    res_release(THIS);
+    return left;
+}
+METHOD(r_GetDevice, 2) { if (ARG(1)) MEM32_W(ARG(1), xdev ? xdev->obj : 0); return 0; }
+METHOD(r_SetPrivateData, 5) { return 0; }
+METHOD(r_GetPrivateData, 4) { return D3DERR_NOTAVAILABLE; }
+METHOD(r_FreePrivateData, 2) { return 0; }
+METHOD(r_SetPriority, 2) { return 0; }
+METHOD(r_GetPriority, 1) { return 0; }
+METHOD(r_PreLoad, 1) { return 0; }
+METHOD(r_GetType, 1) {
+    static const uint32_t type[] = {0, 3, 5, 1, 6, 7};
+    XRes *r = XRES;
+    return (r && r->kind >= 0 && r->kind < 6) ? type[r->kind] : 0;
+}
+METHOD(t_SetLOD, 2) { return 0; }
+METHOD(t_GetLOD, 1) { return 0; }
+METHOD(t_GetLevelCount, 1) { XRes *r = XRES; return r ? r->levels : 1; }
+
+static void write_surface_desc(XRes *s, uint32_t d) {
+    if (!s || !d) return;
+    uint32_t usage = s->is_rt ? 1 : (s->is_depth ? 2 : 0);
+    MEM32_W(d + 0, s->fmt);
+    MEM32_W(d + 4, 1);  /* D3DRTYPE_SURFACE */
+    MEM32_W(d + 8, usage);
+    MEM32_W(d + 12, s->parent ? s->parent->pool : 0);
+    MEM32_W(d + 16, s->size);
+    MEM32_W(d + 20, 0);
+    MEM32_W(d + 24, s->w);
+    MEM32_W(d + 28, s->h);
+}
+
+static uint32_t rect_mem_off(const XRes *r, uint32_t rect_va) {
+    if (!rect_va) return 0;
+    int32_t rx = (int32_t)MEM32(rect_va + 0);
+    int32_t ry = (int32_t)MEM32(rect_va + 4);
+    if (rx < 0) rx = 0;
+    if (ry < 0) ry = 0;
+    int bpp, block;
+    fmt_metrics(r->fmt, &bpp, &block);
+    return block ? ((uint32_t)(ry / 4) * r->pitch + (uint32_t)(rx / 4) * (uint32_t)block)
+                 : ((uint32_t)ry * r->pitch + (uint32_t)rx * (uint32_t)bpp);
+}
+
+static uint32_t lock_surface(XRes *s, uint32_t locked, uint32_t rect) {
+    if (!s || !locked) return D3DERR_INVALIDCALL;
+    if (!s->mem) {
+        s->mem = galloc_try(s->size);
+        if (!s->mem) {
+            rt_log("x360 lock_surface: OOM %ux%u (%u bytes)", s->w, s->h, s->size);
+            return 0x8876017Cu; /* D3DERR_OUTOFVIDEOMEMORY */
+        }
+        if (s->size >= (4u << 20)) {
+            static int dbg_ll = 0;
+            if (dbg_ll < 5) {
+                dbg_ll++;
+                rt_log("DBG LARGE_LOCK#%d f=%d %ux%u size=%u mem=%08X", dbg_ll, rt_frame, s->w, s->h, s->size, s->mem);
+            }
+        }
+    }
+    MEM32_W(locked + 0, s->pitch);
+    MEM32_W(locked + 4, s->mem + rect_mem_off(s, rect));
+    s->dirty = 1;
+    if (s->parent && s->face == 0 && s->level == 0) s->parent->dirty = 1;
+    return 0;
+}
+
+METHOD(t_GetLevelDesc, 3) {
+    XRes *t = XRES;
+    if (!t || !ARG(2)) return D3DERR_INVALIDCALL;
+    uint32_t l = ARG(1), w = t->w >> l, h = t->h >> l;
+    if (!w) w = 1; if (!h) h = 1;
+    uint32_t p = 0, sz = 0;
+    level_size(t->fmt, w, h, &p, &sz);
+    uint32_t d[8] = {t->fmt, 1, t->usage, t->pool, sz, 0, w, h};
+    for (int i = 0; i < 8; i++) MEM32_W(ARG(2) + (uint32_t)(4 * i), d[i]);
+    return 0;
+}
+METHOD(t_GetSurfaceLevel, 3) {
+    XRes *s = tex_level_surf(XRES, 0, ARG(1));
+    if (!s) return D3DERR_INVALIDCALL;
+    res_addref(s->obj);
+    MEM32_W(ARG(2), s->obj);
+    return 0;
+}
+METHOD(t_LockRect, 5) {
+    XRes *t = XRES;
+    uint32_t l = ARG(1);
+    uint32_t rc = lock_surface(tex_level_surf(t, 0, l), ARG(2), ARG(3));
+    if (rc == 0 && t && l == 0) t->dirty = 1;
+    return rc;
+}
+METHOD(t_UnlockRect, 2) { XRes *t = XRES; if (t && ARG(1) == 0) t->dirty = 1; return 0; }
+METHOD(t_AddDirtyRect, 2) { if (XRES) XRES->dirty = 1; return 0; }
+
+METHOD(c_GetCubeMapSurface, 4) {
+    XRes *s = tex_level_surf(XRES, ARG(1) % 6, ARG(2));
+    if (!s) return D3DERR_INVALIDCALL;
+    res_addref(s->obj);
+    MEM32_W(ARG(3), s->obj);
+    return 0;
+}
+METHOD(c_LockRect, 6) {
+    XRes *t = XRES;
+    uint32_t f = ARG(1) % 6, l = ARG(2);
+    uint32_t rc = lock_surface(tex_level_surf(t, f, l), ARG(3), ARG(4));
+    if (rc == 0 && t && f == 0 && l == 0) t->dirty = 1;
+    return rc;
+}
+METHOD(c_UnlockRect, 3) { XRes *t = XRES; if (t && ARG(1) == 0 && ARG(2) == 0) t->dirty = 1; return 0; }
+METHOD(c_AddDirtyRect, 3) { if (XRES) XRES->dirty = 1; return 0; }
+
+METHOD(s_GetContainer, 3) {
+    XRes *r = XRES;
+    if (!r || !r->parent) return E_NOINTERFACE;
+    res_addref(r->parent->obj);
+    MEM32_W(ARG(2), r->parent->obj);
+    return 0;
+}
+METHOD(s_GetDesc, 2) { write_surface_desc(XRES, ARG(1)); return 0; }
+METHOD(s_LockRect, 4) { return lock_surface(XRES, ARG(1), ARG(2)); }
+METHOD(s_UnlockRect, 1) {
+    XRes *s = XRES;
+    if (s) { s->dirty = 1; if (s->parent && s->face == 0 && s->level == 0) s->parent->dirty = 1; }
+    return 0;
+}
+
+METHOD(b_Lock, 5) {
+    XRes *b = XRES;
+    if (!b || !ARG(3)) return D3DERR_INVALIDCALL;
+    uint32_t off = ARG(1) < b->size ? ARG(1) : 0;
+    MEM32_W(ARG(3), b->mem + off);
+    return 0;
+}
+METHOD(b_Unlock, 1) { return 0; }
+METHOD(vb_GetDesc, 2) {
+    XRes *b = XRES;
+    uint32_t d = ARG(1);
+    if (!b || !d) return D3DERR_INVALIDCALL;
+    MEM32_W(d + 0, FMT_VERTEXDATA);
+    MEM32_W(d + 4, 6);
+    MEM32_W(d + 8, b->usage);
+    MEM32_W(d + 12, b->pool);
+    MEM32_W(d + 16, b->size);
+    MEM32_W(d + 20, b->fmt);
+    return 0;
+}
+METHOD(ib_GetDesc, 2) {
+    XRes *b = XRES;
+    uint32_t d = ARG(1);
+    if (!b || !d) return D3DERR_INVALIDCALL;
+    MEM32_W(d + 0, b->fmt);
+    MEM32_W(d + 4, 7);
+    MEM32_W(d + 8, b->usage);
+    MEM32_W(d + 12, b->pool);
+    MEM32_W(d + 16, b->size);
+    return 0;
+}
+
+#define RESOURCE_VT(i) \
+    {i "::QueryInterface", r_QueryInterface}, {i "::AddRef", r_AddRef}, {i "::Release", r_Release}, \
+    {i "::GetDevice", r_GetDevice}, {i "::SetPrivateData", r_SetPrivateData}, {i "::GetPrivateData", r_GetPrivateData}, \
+    {i "::FreePrivateData", r_FreePrivateData}, {i "::SetPriority", r_SetPriority}, {i "::GetPriority", r_GetPriority}, \
+    {i "::PreLoad", r_PreLoad}, {i "::GetType", r_GetType}
+
+static const ComEntry tex_vt[] = {
+    RESOURCE_VT("IDirect3DTexture8"),
+    {"IDirect3DTexture8::SetLOD", t_SetLOD}, {"IDirect3DTexture8::GetLOD", t_GetLOD},
+    {"IDirect3DTexture8::GetLevelCount", t_GetLevelCount}, {"IDirect3DTexture8::GetLevelDesc", t_GetLevelDesc},
+    {"IDirect3DTexture8::GetSurfaceLevel", t_GetSurfaceLevel}, {"IDirect3DTexture8::LockRect", t_LockRect},
+    {"IDirect3DTexture8::UnlockRect", t_UnlockRect}, {"IDirect3DTexture8::AddDirtyRect", t_AddDirtyRect},
+};
+static const ComEntry cube_vt[] = {
+    RESOURCE_VT("IDirect3DCubeTexture8"),
+    {"IDirect3DCubeTexture8::SetLOD", t_SetLOD}, {"IDirect3DCubeTexture8::GetLOD", t_GetLOD},
+    {"IDirect3DCubeTexture8::GetLevelCount", t_GetLevelCount}, {"IDirect3DCubeTexture8::GetLevelDesc", t_GetLevelDesc},
+    {"IDirect3DCubeTexture8::GetCubeMapSurface", c_GetCubeMapSurface}, {"IDirect3DCubeTexture8::LockRect", c_LockRect},
+    {"IDirect3DCubeTexture8::UnlockRect", c_UnlockRect}, {"IDirect3DCubeTexture8::AddDirtyRect", c_AddDirtyRect},
+};
+static const ComEntry surf_vt[] = {
+    {"IDirect3DSurface8::QueryInterface", r_QueryInterface}, {"IDirect3DSurface8::AddRef", r_AddRef},
+    {"IDirect3DSurface8::Release", r_Release}, {"IDirect3DSurface8::GetDevice", r_GetDevice},
+    {"IDirect3DSurface8::SetPrivateData", r_SetPrivateData}, {"IDirect3DSurface8::GetPrivateData", r_GetPrivateData},
+    {"IDirect3DSurface8::FreePrivateData", r_FreePrivateData}, {"IDirect3DSurface8::GetContainer", s_GetContainer},
+    {"IDirect3DSurface8::GetDesc", s_GetDesc}, {"IDirect3DSurface8::LockRect", s_LockRect},
+    {"IDirect3DSurface8::UnlockRect", s_UnlockRect},
+};
+static const ComEntry vb_vt[] = {
+    RESOURCE_VT("IDirect3DVertexBuffer8"),
+    {"IDirect3DVertexBuffer8::Lock", b_Lock}, {"IDirect3DVertexBuffer8::Unlock", b_Unlock},
+    {"IDirect3DVertexBuffer8::GetDesc", vb_GetDesc},
+};
+static const ComEntry ib_vt[] = {
+    RESOURCE_VT("IDirect3DIndexBuffer8"),
+    {"IDirect3DIndexBuffer8::Lock", b_Lock}, {"IDirect3DIndexBuffer8::Unlock", b_Unlock},
+    {"IDirect3DIndexBuffer8::GetDesc", ib_GetDesc},
+};
+
+static void res_init_vtables(void) {
+    vt_tex = com_vtable(tex_vt, (int)(sizeof tex_vt / sizeof *tex_vt));
+    vt_cube = com_vtable(cube_vt, (int)(sizeof cube_vt / sizeof *cube_vt));
+    vt_surf = com_vtable(surf_vt, (int)(sizeof surf_vt / sizeof *surf_vt));
+    vt_vb = com_vtable(vb_vt, (int)(sizeof vb_vt / sizeof *vb_vt));
+    vt_ib = com_vtable(ib_vt, (int)(sizeof ib_vt / sizeof *ib_vt));
+}
+
+/* ---- 矩阵、枚举映射与 CPU vs_1_1 求值器 ---- */
+static const float identity16[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+
+static void mat_mul(float *out, const float *a, const float *b) {
+    float r[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            r[i * 4 + j] = a[i * 4 + 0] * b[0 * 4 + j] + a[i * 4 + 1] * b[1 * 4 + j] +
+                           a[i * 4 + 2] * b[2 * 4 + j] + a[i * 4 + 3] * b[3 * 4 + j];
+    memcpy(out, r, 64);
+}
+
+static uint32_t xsdk_blend_factor(uint32_t b) {
+    switch (b) {
+    case 1: return XSDK_BLEND_ZERO;
+    case 2: return XSDK_BLEND_ONE;
+    case 3: return XSDK_BLEND_SRC_COLOR;
+    case 4: return XSDK_BLEND_ONE_MINUS_SRC_COLOR;
+    case 5: return XSDK_BLEND_SRC_ALPHA;
+    case 6: return XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+    case 7: return XSDK_BLEND_DST_ALPHA;
+    case 8: return XSDK_BLEND_ONE_MINUS_DST_ALPHA;
+    case 9: return XSDK_BLEND_DST_COLOR;
+    case 10: return XSDK_BLEND_ONE_MINUS_DST_COLOR;
+    case 11: return XSDK_BLEND_SRC_ALPHA_SATURATE;
+    case 12: return XSDK_BLEND_SRC_ALPHA;
+    case 13: return XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+    default: return XSDK_BLEND_ONE;
+    }
+}
+
+static uint32_t xsdk_blend_op(uint32_t op) {
+    switch (op) {
+    case 2: return XSDK_BLEND_OP_SUBTRACT;
+    case 3: return XSDK_BLEND_OP_REVERSE_SUBTRACT;
+    case 4: return XSDK_BLEND_OP_MIN;
+    case 5: return XSDK_BLEND_OP_MAX;
+    default: return XSDK_BLEND_OP_ADD;
+    }
+}
+
+/* 注意：Xenos 与 D3D8 的 TRIANGLE_STRIP(5->6) / TRIANGLE_FAN(6->5) 编号互换 */
+static uint32_t xsdk_prim_type(uint32_t pt) {
+    switch (pt) {
+    case 1: return XSDK_PRIMITIVE_POINT_LIST;
+    case 2: return XSDK_PRIMITIVE_LINE_LIST;
+    case 3: return XSDK_PRIMITIVE_LINE_STRIP;
+    case 4: return XSDK_PRIMITIVE_TRIANGLE_LIST;
+    case 5: return XSDK_PRIMITIVE_TRIANGLE_STRIP;
+    case 6: return XSDK_PRIMITIVE_TRIANGLE_FAN;
+    default: return XSDK_PRIMITIVE_TRIANGLE_LIST;
+    }
+}
+
+static uint32_t prim_verts(uint32_t pt, uint32_t count) {
+    switch (pt) {
+    case 1: return count;
+    case 2: return count * 2;
+    case 3: return count + 1;
+    case 4: return count * 3;
+    case 5: case 6: return count + 2;
+    default: return count * 3;
+    }
+}
+
+static inline void read_vs_attr_ptr(const uint8_t *p, int type, float out[4]) {
+    switch (type & 7) {
+    case 0:
+        out[0] = rd_f32le(p); out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 1:
+        out[0] = rd_f32le(p); out[1] = rd_f32le(p + 4); out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 2:
+        out[0] = rd_f32le(p); out[1] = rd_f32le(p + 4); out[2] = rd_f32le(p + 8); out[3] = 1.0f;
+        break;
+    case 3:
+        out[0] = rd_f32le(p); out[1] = rd_f32le(p + 4); out[2] = rd_f32le(p + 8); out[3] = rd_f32le(p + 12);
+        break;
+    case 4: {
+        uint32_t c = rd_u32le(p);
+        out[0] = ((c >> 16) & 0xFF) * (1.0f / 255.0f);
+        out[1] = ((c >> 8) & 0xFF) * (1.0f / 255.0f);
+        out[2] = (c & 0xFF) * (1.0f / 255.0f);
+        out[3] = ((c >> 24) & 0xFF) * (1.0f / 255.0f);
+        break;
+    }
+    case 5: {
+        uint32_t c = rd_u32le(p);
+        out[0] = (float)(c & 0xFF);
+        out[1] = (float)((c >> 8) & 0xFF);
+        out[2] = (float)((c >> 16) & 0xFF);
+        out[3] = (float)((c >> 24) & 0xFF);
+        break;
+    }
+    case 6:
+        out[0] = (float)(int16_t)rd_u16le(p);
+        out[1] = (float)(int16_t)rd_u16le(p + 2);
+        out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 7:
+        out[0] = (float)(int16_t)rd_u16le(p);
+        out[1] = (float)(int16_t)rd_u16le(p + 2);
+        out[2] = (float)(int16_t)rd_u16le(p + 4);
+        out[3] = (float)(int16_t)rd_u16le(p + 6);
+        break;
+    }
+}
+
+static inline float fast_rsq(float x) {
+    if (x <= 0.0f) return 3.0e38f;
+    float xhalf = 0.5f * x;
+    uint32_t i;
+    memcpy(&i, &x, 4);
+    i = 0x5f3759dfu - (i >> 1);
+    float y;
+    memcpy(&y, &i, 4);
+    y = y * (1.5f - xhalf * y * y);
+    y = y * (1.5f - xhalf * y * y);
+    return y;
+}
+
+static inline int fast_round_a0(float x) {
+    return (x >= 0.0f) ? (int)(x + 0.5f) : (int)(x - 0.5f);
+}
+
+static inline const float *vs_src_ptr(uint8_t type, uint16_t n, uint8_t sw, uint8_t mode, uint8_t rel,
+                                      const Vec4 regs[15], const Vec4 vin[16],
+                                      const Vec4 c[96], int a0, float tmp[4]) {
+    static const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float *b = zero4;
+    if (type == 0) b = regs[n].f;
+    else if (type == 1) b = vin[n].f;
+    else if (type == 2) {
+        int idx = rel ? (a0 + (int)n) : (int)n;
+        if ((unsigned)idx < 96u) b = c[idx].f;
+    }
+    if (mode == 0) return b;
+    if (mode == 2) {
+        float x = b[sw & 3];
+        tmp[0] = x; tmp[1] = x; tmp[2] = x; tmp[3] = x;
+        return tmp;
+    }
+    if (mode == 1) {
+        tmp[0] = -b[0]; tmp[1] = -b[1]; tmp[2] = -b[2]; tmp[3] = -b[3];
+        return tmp;
+    }
+    if (mode == 3) {
+        float x = -b[sw & 3];
+        tmp[0] = x; tmp[1] = x; tmp[2] = x; tmp[3] = x;
+        return tmp;
+    }
+    if (mode == 4) {
+        tmp[0] = b[sw & 3]; tmp[1] = b[(sw >> 2) & 3];
+        tmp[2] = b[(sw >> 4) & 3]; tmp[3] = b[(sw >> 6) & 3];
+        return tmp;
+    }
+    tmp[0] = -b[sw & 3]; tmp[1] = -b[(sw >> 2) & 3];
+    tmp[2] = -b[(sw >> 4) & 3]; tmp[3] = -b[(sw >> 6) & 3];
+    return tmp;
+}
+
+static void eval_vs_1_1(const XVS *vs, const Vec4 vin[16], const Vec4 c[96],
+                        Vec4 *oPos_out, Vec4 *oD0_out, Vec4 *oT0_out) {
+    Vec4 regs[15];
+    int max_r = vs->max_r;
+    for (int k = 0; k <= max_r; k++) {
+        regs[k].f[0] = 0.0f; regs[k].f[1] = 0.0f; regs[k].f[2] = 0.0f; regs[k].f[3] = 0.0f;
+    }
+    regs[12].f[0] = 0.0f; regs[12].f[1] = 0.0f; regs[12].f[2] = 0.0f; regs[12].f[3] = 1.0f;
+    regs[13].f[0] = 1.0f; regs[13].f[1] = 1.0f; regs[13].f[2] = 1.0f; regs[13].f[3] = 1.0f;
+    regs[14].f[0] = 0.0f; regs[14].f[1] = 0.0f; regs[14].f[2] = 0.0f; regs[14].f[3] = 1.0f;
+    int a0 = 0;
+
+    const XVsInst *insts = vs->insts;
+    int n_insts = vs->n_insts;
+    for (int i = 0; i < n_insts; i++) {
+        const XVsInst *ins = &insts[i];
+        float t0[4], t1[4], t2[4];
+        const float *p0 = NULL, *p1 = NULL, *p2 = NULL;
+        if (ins->n_src >= 1)
+            p0 = vs_src_ptr(ins->src_type[0], ins->src_idx[0], ins->src_swz[0], ins->src_mode[0], ins->src_rel[0], regs, vin, c, a0, t0);
+        if (ins->n_src >= 2 && (ins->op < 20 || ins->op > 24))
+            p1 = vs_src_ptr(ins->src_type[1], ins->src_idx[1], ins->src_swz[1], ins->src_mode[1], ins->src_rel[1], regs, vin, c, a0, t1);
+        if (ins->n_src >= 3)
+            p2 = vs_src_ptr(ins->src_type[2], ins->src_idx[2], ins->src_swz[2], ins->src_mode[2], ins->src_rel[2], regs, vin, c, a0, t2);
+
+        uint8_t dslot = ins->dst_slot;
+        uint8_t mask = ins->dst_mask;
+        float r0, r1, r2, r3;
+
+        switch (ins->op) {
+        case 1:
+            if (dslot == 15) { a0 = fast_round_a0(p0[0]); continue; }
+            r0 = p0[0]; r1 = p0[1]; r2 = p0[2]; r3 = p0[3];
+            break;
+        case 2:
+            r0 = p0[0] + p1[0]; r1 = p0[1] + p1[1];
+            r2 = p0[2] + p1[2]; r3 = p0[3] + p1[3];
+            break;
+        case 3:
+            r0 = p0[0] - p1[0]; r1 = p0[1] - p1[1];
+            r2 = p0[2] - p1[2]; r3 = p0[3] - p1[3];
+            break;
+        case 4:
+            r0 = p0[0] * p1[0] + p2[0]; r1 = p0[1] * p1[1] + p2[1];
+            r2 = p0[2] * p1[2] + p2[2]; r3 = p0[3] * p1[3] + p2[3];
+            break;
+        case 5:
+            r0 = p0[0] * p1[0]; r1 = p0[1] * p1[1];
+            r2 = p0[2] * p1[2]; r3 = p0[3] * p1[3];
+            break;
+        case 6: {
+            float v = (p0[3] == 0.0f) ? 3.0e38f : (1.0f / p0[3]);
+            r0 = v; r1 = v; r2 = v; r3 = v;
+            break;
+        }
+        case 7: {
+            float v = fast_rsq(fabsf(p0[3]));
+            r0 = v; r1 = v; r2 = v; r3 = v;
+            break;
+        }
+        case 8: {
+            float d = p0[0] * p1[0] + p0[1] * p1[1] + p0[2] * p1[2];
+            if (dslot < 15) {
+                float *df = regs[dslot].f;
+                if (mask == 1) df[0] = d;
+                else if (mask == 2) df[1] = d;
+                else if (mask == 4) df[2] = d;
+                else if (mask == 8) df[3] = d;
+                else if (mask == 0xFu) { df[0] = d; df[1] = d; df[2] = d; df[3] = d; }
+                else {
+                    if (mask & 1) df[0] = d;
+                    if (mask & 2) df[1] = d;
+                    if (mask & 4) df[2] = d;
+                    if (mask & 8) df[3] = d;
+                }
+            } else {
+                a0 = fast_round_a0(d);
+            }
+            continue;
+        }
+        case 9: {
+            float d = p0[0] * p1[0] + p0[1] * p1[1] + p0[2] * p1[2] + p0[3] * p1[3];
+            if (dslot < 15) {
+                float *df = regs[dslot].f;
+                if (mask == 1) df[0] = d;
+                else if (mask == 2) df[1] = d;
+                else if (mask == 4) df[2] = d;
+                else if (mask == 8) df[3] = d;
+                else if (mask == 0xFu) { df[0] = d; df[1] = d; df[2] = d; df[3] = d; }
+                else {
+                    if (mask & 1) df[0] = d;
+                    if (mask & 2) df[1] = d;
+                    if (mask & 4) df[2] = d;
+                    if (mask & 8) df[3] = d;
+                }
+            } else {
+                a0 = fast_round_a0(d);
+            }
+            continue;
+        }
+        case 10:
+            r0 = p0[0] < p1[0] ? p0[0] : p1[0];
+            r1 = p0[1] < p1[1] ? p0[1] : p1[1];
+            r2 = p0[2] < p1[2] ? p0[2] : p1[2];
+            r3 = p0[3] < p1[3] ? p0[3] : p1[3];
+            break;
+        case 11:
+            r0 = p0[0] > p1[0] ? p0[0] : p1[0];
+            r1 = p0[1] > p1[1] ? p0[1] : p1[1];
+            r2 = p0[2] > p1[2] ? p0[2] : p1[2];
+            r3 = p0[3] > p1[3] ? p0[3] : p1[3];
+            break;
+        case 12:
+            r0 = p0[0] < p1[0] ? 1.0f : 0.0f;
+            r1 = p0[1] < p1[1] ? 1.0f : 0.0f;
+            r2 = p0[2] < p1[2] ? 1.0f : 0.0f;
+            r3 = p0[3] < p1[3] ? 1.0f : 0.0f;
+            break;
+        case 13:
+            r0 = p0[0] >= p1[0] ? 1.0f : 0.0f;
+            r1 = p0[1] >= p1[1] ? 1.0f : 0.0f;
+            r2 = p0[2] >= p1[2] ? 1.0f : 0.0f;
+            r3 = p0[3] >= p1[3] ? 1.0f : 0.0f;
+            break;
+        case 14: {
+            float v = exp2f(p0[3]);
+            r0 = v; r1 = v; r2 = v; r3 = v;
+            break;
+        }
+        case 15: case 79: {
+            float a = fabsf(p0[3]);
+            float v = (a == 0.0f) ? -3.0e38f : log2f(a);
+            r0 = v; r1 = v; r2 = v; r3 = v;
+            break;
+        }
+        case 16: {
+            float d = p0[0] > 0.0f ? p0[0] : 0.0f;
+            float p = p0[3] < -127.9961f ? -127.9961f : (p0[3] > 127.9961f ? 127.9961f : p0[3]);
+            r0 = 1.0f; r1 = d;
+            r2 = (p0[0] > 0.0f && p0[1] > 0.0f) ? powf(p0[1], p) : 0.0f;
+            r3 = 1.0f;
+            break;
+        }
+        case 17:
+            r0 = 1.0f; r1 = p0[1] * p1[1]; r2 = p0[2]; r3 = p1[3];
+            break;
+        case 19:
+            r0 = p0[0] - floorf(p0[0]);
+            r1 = p0[1] - floorf(p0[1]);
+            r2 = p0[2] - floorf(p0[2]);
+            r3 = p0[3] - floorf(p0[3]);
+            break;
+        case 78: {
+            float f = floorf(p0[3]);
+            r0 = exp2f(f); r1 = p0[3] - f; r2 = exp2f(p0[3]); r3 = 1.0f;
+            break;
+        }
+        case 20: case 21: case 22: case 23: case 24: {
+            uint8_t mtype = ins->src_type[1];
+            int base_idx = (int)ins->src_idx[1] + (ins->src_rel[1] ? a0 : 0);
+            const Vec4 *mb = NULL;
+            int limit = 0;
+            if (mtype == 2) { mb = c; limit = 96; }
+            else if (mtype == 0) { mb = regs; limit = 12; }
+            r0 = r1 = r2 = r3 = 0.0f;
+            if (mb && (unsigned)base_idx < (unsigned)limit) {
+                float x = p0[0], y = p0[1], z = p0[2], w = p0[3];
+                if (ins->op == 20 && base_idx + 3 < limit) {
+                    const float *m0 = mb[base_idx + 0].f, *m1 = mb[base_idx + 1].f;
+                    const float *m2 = mb[base_idx + 2].f, *m3 = mb[base_idx + 3].f;
+                    r0 = x * m0[0] + y * m0[1] + z * m0[2] + w * m0[3];
+                    r1 = x * m1[0] + y * m1[1] + z * m1[2] + w * m1[3];
+                    r2 = x * m2[0] + y * m2[1] + z * m2[2] + w * m2[3];
+                    r3 = x * m3[0] + y * m3[1] + z * m3[2] + w * m3[3];
+                } else if (ins->op == 21 && base_idx + 2 < limit) {
+                    const float *m0 = mb[base_idx + 0].f, *m1 = mb[base_idx + 1].f, *m2 = mb[base_idx + 2].f;
+                    r0 = x * m0[0] + y * m0[1] + z * m0[2] + w * m0[3];
+                    r1 = x * m1[0] + y * m1[1] + z * m1[2] + w * m1[3];
+                    r2 = x * m2[0] + y * m2[1] + z * m2[2] + w * m2[3];
+                } else if (ins->op == 23 && base_idx + 2 < limit) {
+                    const float *m0 = mb[base_idx + 0].f, *m1 = mb[base_idx + 1].f, *m2 = mb[base_idx + 2].f;
+                    r0 = x * m0[0] + y * m0[1] + z * m0[2];
+                    r1 = x * m1[0] + y * m1[1] + z * m1[2];
+                    r2 = x * m2[0] + y * m2[1] + z * m2[2];
+                } else {
+                    static const int rows[5] = {4, 3, 4, 3, 2};
+                    static const int dims[5] = {4, 4, 3, 3, 3};
+                    int nr = rows[ins->op - 20], dim = dims[ins->op - 20];
+                    float out4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int row = 0; row < nr && base_idx + row < limit; row++) {
+                        const float *mv = mb[base_idx + row].f;
+                        float d = x * mv[0] + y * mv[1] + z * mv[2];
+                        if (dim == 4) d += w * mv[3];
+                        out4[row] = d;
+                    }
+                    r0 = out4[0]; r1 = out4[1]; r2 = out4[2]; r3 = out4[3];
+                }
+            }
+            break;
+        }
+        default:
+            continue;
+        }
+
+        if (dslot == 15) {
+            a0 = fast_round_a0(r0);
+        } else {
+            float *dst = regs[dslot].f;
+            if (mask == 0xFu) {
+                dst[0] = r0; dst[1] = r1; dst[2] = r2; dst[3] = r3;
+            } else {
+                if (mask & 1) dst[0] = r0;
+                if (mask & 2) dst[1] = r1;
+                if (mask & 4) dst[2] = r2;
+                if (mask & 8) dst[3] = r3;
+            }
+        }
+    }
+    *oPos_out = regs[12];
+    *oD0_out = regs[13];
+    *oT0_out = regs[14];
+}
+
+/* ---- 通用清屏 / 提亮四边形 ---- */
+static void xenos_draw_clear_quad(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                  uint32_t flags, uint32_t argb, float z) {
+    if (!xenos_ready || !w || !h) return;
+    xenos_ensure_target();
+    xenos_ensure_shaders();
+
+    float r = ((argb >> 16) & 0xFF) * (1.0f / 255.0f);
+    float g = ((argb >> 8) & 0xFF) * (1.0f / 255.0f);
+    float b = (argb & 0xFF) * (1.0f / 255.0f);
+    float a = ((argb >> 24) & 0xFF) * (1.0f / 255.0f);
+
+    X360Vtx quad[4] = {
+        { -1.0f,  1.0f, z, 1.0f, r, g, b, a, 0.0f, 0.0f },
+        {  1.0f,  1.0f, z, 1.0f, r, g, b, a, 1.0f, 0.0f },
+        { -1.0f, -1.0f, z, 1.0f, r, g, b, a, 0.0f, 1.0f },
+        {  1.0f, -1.0f, z, 1.0f, r, g, b, a, 1.0f, 1.0f },
+    };
+    uint32_t qaddr = 0;
+    volatile uint32_t *qmem = xenos_scratch_alloc((uint32_t)sizeof quad, &qaddr);
+    write_gpu_words(qmem, quad, (uint32_t)sizeof quad);
+
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)cur_rt_w, (float)cur_rt_h, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(x, y, w, h);
+
+    XsdkDepthStencil ds = {
+        .depth_test = (flags & 2) != 0,
+        .depth_write = (flags & 2) != 0,
+        .depth_compare = XSDK_COMPARE_ALWAYS,
+    };
+    XsdkDepthStencilState dss;
+    xsdk_gpu_depth_stencil_state(&dss, &ds);
+    xsdk_gpu_set_depth_stencil(&dss);
+
+    XsdkBlend bl = {
+        .color_source = XSDK_BLEND_ONE,
+        .color_dest = XSDK_BLEND_ZERO,
+        .color_op = XSDK_BLEND_OP_ADD,
+        .alpha_source = XSDK_BLEND_ONE,
+        .alpha_dest = XSDK_BLEND_ZERO,
+        .alpha_op = XSDK_BLEND_OP_ADD,
+        .write_mask = (flags & 1) ? XSDK_WRITE_ALL : 0,
+    };
+    XsdkBlendState bls;
+    xsdk_gpu_blend_state(&bls, &bl);
+    xsdk_gpu_set_blend(&bls);
+
+    XsdkRaster rs = {
+        .cull = XSDK_CULL_NONE,
+        .front_clockwise = true,
+        .fill = XSDK_FILL_SOLID,
+    };
+    XsdkRasterState rss;
+    xsdk_gpu_raster_state(&rss, &rs);
+    xsdk_gpu_set_raster(&rss);
+
+    const float pparams[4] = { 1.0f, 0.0f, 0.0f, -1.0f };
+    xsdk_gpu_set_vertex_constants(SH4_X360_VERT_PUSH, identity16, SH4_X360_VERT_PUSH_REGISTERS);
+    xsdk_gpu_set_pixel_constants(SH4_X360_FRAG_PUSH, pparams, SH4_X360_FRAG_PUSH_REGISTERS);
+    xsdk_gpu_set_texture(SH4_X360_FRAG_SAMPLER_0_0, &white_tex, &point_clamp_sampler);
+    xsdk_gpu_set_vertices(0, qaddr, (uint32_t)sizeof quad);
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
+
+    rt_dirty = 1;
+    if (xdev && xdev->rt == xdev->backbuffer) bb_dirty_in_edram = 1;
+    xcache.vp_valid = xcache.depth_valid = xcache.blend_valid = xcache.raster_valid = 0;
+    xcache.mvp_valid = xcache.ps_params_valid = xcache.tex_valid = 0;
+}
+
+/* ---- Xenos 核心绘制函数 ---- */
+static void xenos_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, uint32_t stride,
+                              uint32_t idx_va, int idx_32, uint32_t n_prims, uint32_t base_vtx, uint32_t min_vtx) {
+    if (!xenos_ready || !n_verts || !n_prims || !stream_va) return;
+    frame_draws++;
+    xenos_ensure_target();
+
+    XVS *vs = vs_of(xdev->vs);
+    uint32_t fvf = xdev->vs < 0xF0000000u ? xdev->vs : 0;
+    int rhw = fvf ? ((fvf & 0x0E) == 0x04) : (vs && !vs->has_func && vs->pos_type == 3);
+    uint8_t psk = (xdev->ps && xdev->ps < 256) ? ps_kind[xdev->ps] : PS_DEFAULT;
+    float ps_a = clamp01(xdev->psc[0][3]);
+
+    uint32_t cop = xdev->tss[0][1];
+    uint32_t carg1_raw = xdev->tss[0][2], carg1 = carg1_raw & 0xFu;
+    uint32_t carg2_raw = xdev->tss[0][3], carg2 = carg2_raw & 0xFu;
+    uint32_t aop = xdev->tss[0][4];
+    uint32_t aarg1_raw = xdev->tss[0][5], aarg1 = aarg1_raw & 0xFu;
+    uint32_t aarg2_raw = xdev->tss[0][6], aarg2 = aarg2_raw & 0xFu;
+    uint32_t tf = xdev->rs[60];
+    float tf_r = ((tf >> 16) & 0xFF) * (1.0f / 255.0f);
+    float tf_g = ((tf >> 8) & 0xFF) * (1.0f / 255.0f);
+    float tf_b = (tf & 0xFF) * (1.0f / 255.0f);
+    float tf_a = ((tf >> 24) & 0xFF) * (1.0f / 255.0f);
+
+    int stg0_on = (cop != 1);
+    int col_uses_tex = stg0_on && ((cop == 2) ? (carg1 == 2) : (cop == 3) ? (carg2 == 2) : (carg1 == 2 || carg2 == 2));
+    int alp_uses_tex = stg0_on && (aop != 1) && ((aop == 2) ? (aarg1 == 2) : (aop == 3) ? (aarg2 == 2) : (aarg1 == 2 || aarg2 == 2));
+    int use_tex = (xdev->ps != 0) || col_uses_tex || alp_uses_tex;
+    int col_tex_only = (!xdev->ps) && stg0_on && ((cop == 2 && carg1 == 2) || (cop == 3 && carg2 == 2));
+    int col_tfactor = (!xdev->ps) && stg0_on && (((cop == 2) && carg1 == 3) || ((cop == 3) && carg2 == 3) ||
+                                                 ((cop >= 4 && cop <= 6) && (carg1 == 3 || carg2 == 3)));
+    int alp_tex_only = (!xdev->ps) && stg0_on && ((aop == 2 && aarg1 == 2) || (aop == 3 && aarg2 == 2));
+    int alp_tfactor = (!xdev->ps) && stg0_on && (((aop == 2) && aarg1 == 3) || ((aop == 3) && aarg2 == 3) ||
+                                                 ((aop >= 4 && aop <= 6) && (aarg1 == 3 || aarg2 == 3)));
+    int col_comp = (!xdev->ps && stg0_on && !col_tex_only) && (
+        (cop == 2 && (carg1_raw & 0x10u)) ||
+        (cop == 3 && (carg2_raw & 0x10u)) ||
+        (cop >= 4 && cop <= 6 && ((carg1 != 2 && (carg1_raw & 0x10u)) || (carg2 != 2 && (carg2_raw & 0x10u)))));
+    int alp_comp = (!xdev->ps && stg0_on && !alp_tex_only) && (
+        (aop == 2 && (aarg1_raw & 0x10u)) ||
+        (aop == 3 && (aarg2_raw & 0x10u)) ||
+        (aop >= 4 && aop <= 6 && ((aarg1 != 2 && (aarg1_raw & 0x10u)) || (aarg2 != 2 && (aarg2_raw & 0x10u)))));
+
+    uint32_t n_idx = idx_va ? prim_verts(pt, n_prims) : 0;
+    const uint8_t *ib_ptr = idx_va ? (const uint8_t *)GPTR(idx_va) : NULL;
+    uint32_t vtx_lo = 0, shade_verts = n_verts;
+    int use_remap = 0;
+    int have_ib16_cache = 0;
+    if (idx_va && n_idx > 0) {
+        if (n_verts > 32 && n_verts <= 65536 && n_idx <= 65536) {
+            if (++cur_vtx_gen == 0) {
+                memset(vtx_gen, 0, sizeof vtx_gen);
+                cur_vtx_gen = 1;
+            }
+            uint32_t nu = 0;
+            if (idx_32) {
+                for (uint32_t k = 0; k < n_idx; k++) {
+                    uint32_t idx = rd_u32le(ib_ptr + k * 4);
+                    idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                    if (idx >= n_verts) idx = n_verts - 1;
+                    if (vtx_gen[idx] != cur_vtx_gen) {
+                        vtx_gen[idx] = cur_vtx_gen;
+                        vtx_remap[idx] = (uint16_t)nu;
+                        vtx_src_list[nu++] = (uint16_t)idx;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < n_idx; k++) {
+                    uint32_t idx = rd_u16le(ib_ptr + k * 2);
+                    idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                    if (idx >= n_verts) idx = n_verts - 1;
+                    if (vtx_gen[idx] != cur_vtx_gen) {
+                        vtx_gen[idx] = cur_vtx_gen;
+                        vtx_remap[idx] = (uint16_t)nu;
+                        vtx_src_list[nu++] = (uint16_t)idx;
+                    }
+                    remap_ib16[k] = vtx_remap[idx];
+                }
+                have_ib16_cache = 1;
+            }
+            use_remap = 1;
+            shade_verts = nu;
+        } else {
+            uint32_t lo = n_verts - 1, hi = 0;
+            if (idx_32) {
+                for (uint32_t k = 0; k < n_idx; k++) {
+                    uint32_t idx = rd_u32le(ib_ptr + k * 4);
+                    idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                    if (idx >= n_verts) idx = n_verts - 1;
+                    if (idx < lo) lo = idx;
+                    if (idx > hi) hi = idx;
+                }
+            } else {
+                for (uint32_t k = 0; k < n_idx; k++) {
+                    uint32_t idx = rd_u16le(ib_ptr + k * 2);
+                    idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                    if (idx >= n_verts) idx = n_verts - 1;
+                    if (idx < lo) lo = idx;
+                    if (idx > hi) hi = idx;
+                }
+            }
+            vtx_lo = lo;
+            shade_verts = hi - lo + 1;
+        }
+    }
+    if (!shade_verts) return;
+
+    uint32_t vbytes = shade_verts * (uint32_t)sizeof(X360Vtx);
+    uint32_t ibytes = idx_va ? ((n_idx * (idx_32 ? 4u : 2u) + 15u) & ~15u) : 0;
+    if (scratch_pos + ((vbytes + 15u) & ~15u) + ibytes > XENOS_SCRATCH_HALF) {
+        xsdk_gpu_wait(xsdk_gpu_fence(), 2000);
+        scratch_pos = 0;
+        frame_scratch_wraps++;
+    }
+
+    uint32_t vbuf_addr = 0;
+    volatile uint32_t *vbuf_mem = xenos_scratch_alloc(vbytes, &vbuf_addr);
+
+    X360Vtx vbatch[32];
+    if (vs && vs->has_func) {
+        if (vs->has_consts) {
+            for (int k = 0; k < 96; k++)
+                if (vs->const_set[k]) memcpy(xdev->vsc[k], vs->consts[k], 16);
+        }
+        const uint8_t *st_ptr[16];
+        uint32_t st_stride[16];
+        st_ptr[0] = (const uint8_t *)GPTR(stream_va);
+        st_stride[0] = stride;
+        for (int s = 1; s < 16; s++) {
+            XRes *vb = res_of(xdev->stream[s]);
+            st_ptr[s] = vb ? (const uint8_t *)GPTR(vb->mem + (base_vtx + min_vtx) * xdev->stride[s]) : NULL;
+            st_stride[s] = xdev->stride[s];
+        }
+        int n_act = vs->n_active_in;
+        uint8_t act_reg[16];
+        const uint8_t *act_ptr[16];
+        uint32_t act_stride[16];
+        int act_type[16];
+        for (int a = 0; a < n_act; a++) {
+            uint8_t reg = vs->active_regs[a];
+            int st = vs->in[reg].stream;
+            act_reg[a] = reg;
+            act_type[a] = vs->in[reg].type;
+            if (st >= 0 && st < 16 && st_ptr[st]) {
+                act_ptr[a] = st_ptr[st] + (uint32_t)vs->in[reg].off;
+                act_stride[a] = st_stride[st];
+            } else {
+                act_ptr[a] = NULL;
+                act_stride[a] = 0;
+            }
+        }
+        int col_mode = col_tex_only ? 1 : (col_tfactor ? 2 : 0);
+        int alp_mode = (psk == PS_CONST_ALPHA || psk == PS_MUL_CONST_ALPHA) ? 3 :
+                       (alp_tex_only ? 1 : (alp_tfactor ? 2 : 0));
+
+        frame_vs_verts += shade_verts;
+        frame_vs_insts += (uint64_t)shade_verts * (uint64_t)vs->n_insts;
+        const Vec4 *vsc_vec = (const Vec4 *)xdev->vsc;
+        for (uint32_t base = 0; base < shade_verts; base += 32) {
+            uint32_t cnt = shade_verts - base;
+            if (cnt > 32) cnt = 32;
+            for (uint32_t b = 0; b < cnt; b++) {
+                uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
+                Vec4 vin[16];
+                for (int a = 0; a < n_act; a++) {
+                    uint8_t reg = act_reg[a];
+                    if (act_ptr[a]) {
+                        read_vs_attr_ptr(act_ptr[a] + src_i * act_stride[a], act_type[a], vin[reg].f);
+                    } else {
+                        vin[reg].f[0] = 0.0f; vin[reg].f[1] = 0.0f; vin[reg].f[2] = 0.0f; vin[reg].f[3] = 1.0f;
+                    }
+                }
+                Vec4 oPos, oD0, oT0;
+                eval_vs_1_1(vs, vin, vsc_vec, &oPos, &oD0, &oT0);
+                X360Vtx *vo = &vbatch[b];
+                vo->x = oPos.f[0]; vo->y = oPos.f[1]; vo->z = oPos.f[2]; vo->w = oPos.f[3];
+                if (col_mode == 0) {
+                    vo->r = clamp01(oD0.f[0]); vo->g = clamp01(oD0.f[1]); vo->b = clamp01(oD0.f[2]);
+                } else if (col_mode == 1) {
+                    vo->r = 1.0f; vo->g = 1.0f; vo->b = 1.0f;
+                } else {
+                    vo->r = tf_r; vo->g = tf_g; vo->b = tf_b;
+                }
+                if (col_comp) { vo->r = 1.0f - vo->r; vo->g = 1.0f - vo->g; vo->b = 1.0f - vo->b; }
+                vo->a = (alp_mode == 3) ? ps_a : ((alp_mode == 0) ? clamp01(oD0.f[3]) : (alp_mode == 1 ? 1.0f : tf_a));
+                if (alp_comp) vo->a = 1.0f - vo->a;
+                vo->u = oT0.f[0];
+                vo->v = oT0.f[1];
+            }
+            volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
+            const uint32_t *src32 = (const uint32_t *)vbatch;
+            uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
+            for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
+        }
+    } else {
+        int has_normal = (fvf & 0x10) != 0;
+        int has_diffuse = fvf ? ((fvf & 0x40) != 0) : (vs && vs->diff_off >= 0);
+        int has_spec = (fvf & 0x80) != 0;
+        int n_tex = fvf ? ((fvf >> 8) & 0xF) : (vs && vs->tex_off >= 0 ? 1 : 0);
+
+        uint32_t pos_off = vs ? (uint32_t)vs->pos_off : 0;
+        uint32_t pos_sz = rhw ? 16 : 12;
+        uint32_t diff_off = vs ? (uint32_t)(vs->diff_off >= 0 ? vs->diff_off : 0) : (pos_sz + (has_normal ? 12 : 0));
+        uint32_t tex_off = vs ? (uint32_t)(vs->tex_off >= 0 ? vs->tex_off : 0) : (diff_off + (has_diffuse ? 4 : 0) + (has_spec ? 4 : 0));
+        const uint8_t *vb_ptr = (const uint8_t *)GPTR(stream_va);
+        int read_diff = has_diffuse && diff_off + 4 <= stride;
+        int read_tex = (n_tex > 0 || !fvf) && tex_off + 8 <= stride;
+
+        for (uint32_t base = 0; base < shade_verts; base += 32) {
+            uint32_t cnt = shade_verts - base;
+            if (cnt > 32) cnt = 32;
+            for (uint32_t b = 0; b < cnt; b++) {
+                uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
+                const uint8_t *s = vb_ptr + src_i * stride;
+                X360Vtx *vo = &vbatch[b];
+                vo->x = rd_f32le(s + pos_off);
+                vo->y = rd_f32le(s + pos_off + 4);
+                vo->z = rd_f32le(s + pos_off + 8);
+                vo->w = 1.0f;
+                float r = 1.0f, g = 1.0f, bl = 1.0f, a = 1.0f;
+                if (read_diff) {
+                    uint32_t c = rd_u32le(s + diff_off);
+                    a = ((c >> 24) & 0xFF) * (1.0f / 255.0f);
+                    r = ((c >> 16) & 0xFF) * (1.0f / 255.0f);
+                    g = ((c >> 8) & 0xFF) * (1.0f / 255.0f);
+                    bl = (c & 0xFF) * (1.0f / 255.0f);
+                }
+                vo->r = col_tex_only ? 1.0f : (col_tfactor ? tf_r : r);
+                vo->g = col_tex_only ? 1.0f : (col_tfactor ? tf_g : g);
+                vo->b = col_tex_only ? 1.0f : (col_tfactor ? tf_b : bl);
+                if (col_comp) { vo->r = 1.0f - vo->r; vo->g = 1.0f - vo->g; vo->b = 1.0f - vo->b; }
+                vo->a = (psk == PS_CONST_ALPHA || psk == PS_MUL_CONST_ALPHA) ? ps_a :
+                        (alp_tex_only ? 1.0f : (alp_tfactor ? tf_a : a));
+                if (alp_comp) vo->a = 1.0f - vo->a;
+                if (read_tex) {
+                    vo->u = rd_f32le(s + tex_off);
+                    vo->v = rd_f32le(s + tex_off + 4);
+                } else {
+                    vo->u = 0.0f;
+                    vo->v = 0.0f;
+                }
+            }
+            volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
+            const uint32_t *src32 = (const uint32_t *)vbatch;
+            uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
+            for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
+        }
+    }
+    xsdk_gpu_invalidate(vbuf_addr, vbytes);
+
+    /* Viewport & Scissor */
+    float vpx = xdev->vp_x >= 0.0f ? xdev->vp_x : 0.0f;
+    float vpy = xdev->vp_y >= 0.0f ? xdev->vp_y : 0.0f;
+    float vpw = xdev->vp_w > 0.0f ? xdev->vp_w : (float)cur_rt_w;
+    float vph = xdev->vp_h > 0.0f ? xdev->vp_h : (float)cur_rt_h;
+    if (vpx + vpw > (float)cur_rt_w) vpw = (float)cur_rt_w - vpx;
+    if (vpy + vph > (float)cur_rt_h) vph = (float)cur_rt_h - vpy;
+    if (vpw < 1.0f) { vpx = 0.0f; vpw = (float)cur_rt_w; }
+    if (vph < 1.0f) { vpy = 0.0f; vph = (float)cur_rt_h; }
+    float zmin = xdev->vp_minz, zmax = xdev->vp_maxz;
+    if (zmax <= zmin) { zmin = 0.0f; zmax = 1.0f; }
+
+    if (!xcache.vp_valid || xcache.vpx != vpx || xcache.vpy != vpy ||
+        xcache.vpw != vpw || xcache.vph != vph ||
+        xcache.zmin != zmin || xcache.zmax != zmax) {
+        xsdk_gpu_set_viewport(vpx, vpy, vpw, vph, zmin, zmax);
+        xsdk_gpu_set_scissor((uint32_t)vpx, (uint32_t)vpy, (uint32_t)vpw, (uint32_t)vph);
+        xcache.vpx = vpx; xcache.vpy = vpy; xcache.vpw = vpw; xcache.vph = vph;
+        xcache.zmin = zmin; xcache.zmax = zmax;
+        xcache.vp_valid = 1;
+    }
+
+    /* MVP 矩阵（列主序传给 GLSL pc.mvp * a_pos） */
+    float mvp[16];
+    if (vs && vs->has_func) {
+        memcpy(mvp, identity16, 64);
+    } else if (rhw) {
+        memset(mvp, 0, sizeof mvp);
+        mvp[0]  = 2.0f / vpw;
+        mvp[5]  = -2.0f / vph;
+        mvp[10] = 1.0f;
+        mvp[12] = -1.0f - 2.0f * vpx / vpw;
+        mvp[13] =  1.0f + 2.0f * vpy / vph;
+        mvp[15] = 1.0f;
+    } else {
+        float mv[16];
+        mat_mul(mv, xdev->world[0], xdev->view);
+        mat_mul(mvp, mv, xdev->proj);
+    }
+
+    /* Depth / Stencil */
+    XsdkDepthStencil ds_cfg;
+    memset(&ds_cfg, 0, sizeof ds_cfg);
+    ds_cfg.depth_test = (!cur_rt_no_depth && xdev->rs[7] && xdev->ds) != 0;
+    ds_cfg.depth_write = (!cur_rt_no_depth && xdev->rs[14] && xdev->ds) != 0;
+    ds_cfg.depth_compare = (xdev->rs[23] >= 1 && xdev->rs[23] <= 8) ? (xdev->rs[23] - 1u) : XSDK_COMPARE_LESS_EQUAL;
+    XsdkDepthStencilState ds_st;
+    xsdk_gpu_depth_stencil_state(&ds_st, &ds_cfg);
+    if (!xcache.depth_valid || memcmp(&xcache.depth, &ds_st, sizeof ds_st) != 0) {
+        xsdk_gpu_set_depth_stencil(&ds_st);
+        xcache.depth = ds_st;
+        xcache.depth_valid = 1;
+    }
+
+    /* Blend + Color Write Mask */
+    uint32_t cwe = xdev->rs[168];
+    uint32_t wmask = ((cwe & 1) ? XSDK_WRITE_RED : 0) | ((cwe & 2) ? XSDK_WRITE_GREEN : 0) |
+                     ((cwe & 4) ? XSDK_WRITE_BLUE : 0) | ((cwe & 8) ? XSDK_WRITE_ALPHA : 0);
+    XsdkBlend bl_cfg;
+    memset(&bl_cfg, 0, sizeof bl_cfg);
+    bl_cfg.write_mask = wmask;
+    if (xdev->rs[27]) {
+        uint32_t sb, db;
+        if (xdev->rs[19] == 12) { sb = XSDK_BLEND_SRC_ALPHA; db = XSDK_BLEND_ONE_MINUS_SRC_ALPHA; }
+        else if (xdev->rs[19] == 13) { sb = XSDK_BLEND_ONE_MINUS_SRC_ALPHA; db = XSDK_BLEND_SRC_ALPHA; }
+        else { sb = xsdk_blend_factor(xdev->rs[19]); db = xsdk_blend_factor(xdev->rs[20]); }
+        uint32_t bop = xsdk_blend_op(xdev->rs[171]);
+        bl_cfg.color_source = bl_cfg.alpha_source = sb;
+        bl_cfg.color_dest   = bl_cfg.alpha_dest   = db;
+        bl_cfg.color_op     = bl_cfg.alpha_op     = bop;
+    } else {
+        bl_cfg.color_source = bl_cfg.alpha_source = XSDK_BLEND_ONE;
+        bl_cfg.color_dest   = bl_cfg.alpha_dest   = XSDK_BLEND_ZERO;
+        bl_cfg.color_op     = bl_cfg.alpha_op     = XSDK_BLEND_OP_ADD;
+    }
+    XsdkBlendState bl_st;
+    xsdk_gpu_blend_state(&bl_st, &bl_cfg);
+    if (!xcache.blend_valid || memcmp(&xcache.blend, &bl_st, sizeof bl_st) != 0) {
+        xsdk_gpu_set_blend(&bl_st);
+        xcache.blend = bl_st;
+        xcache.blend_valid = 1;
+    }
+
+    /* Raster / Cull (D3D8: 1=NONE, 2=CW=FRONT, 3=CCW=BACK) */
+    XsdkRaster rs_cfg;
+    memset(&rs_cfg, 0, sizeof rs_cfg);
+    rs_cfg.cull = (xdev->rs[22] == 1) ? XSDK_CULL_NONE : (xdev->rs[22] == 2 ? XSDK_CULL_FRONT : XSDK_CULL_BACK);
+    rs_cfg.front_clockwise = true;
+    rs_cfg.fill = XSDK_FILL_SOLID;
+    XsdkRasterState rs_st;
+    xsdk_gpu_raster_state(&rs_st, &rs_cfg);
+    if (!xcache.raster_valid || memcmp(&xcache.raster, &rs_st, sizeof rs_st) != 0) {
+        xsdk_gpu_set_raster(&rs_st);
+        xcache.raster = rs_st;
+        xcache.raster_valid = 1;
+    }
+
+    /* Shaders & Constants */
+    xenos_ensure_shaders();
+    if (!xcache.mvp_valid || memcmp(xcache.mvp, mvp, 64) != 0) {
+        xsdk_gpu_set_vertex_constants(SH4_X360_VERT_PUSH, mvp, SH4_X360_VERT_PUSH_REGISTERS);
+        memcpy(xcache.mvp, mvp, 64);
+        xcache.mvp_valid = 1;
+    }
+
+    /* Pixel Shader params: color scale (1x/2x/4x) + alpha test */
+    float ps_params[4];
+    ps_params[0] = (!xdev->ps && cop == 5) ? 2.0f : ((!xdev->ps && cop == 6) ? 4.0f : 1.0f);
+    if (xdev->rs[15]) {
+        uint32_t afn = xdev->rs[25];
+        float aref = (float)(xdev->rs[24] & 0xFFu) * (1.0f / 255.0f);
+        ps_params[1] = aref;
+        switch (afn) {
+        case 1: /* NEVER */        ps_params[2] =  0.0f; ps_params[3] =  1.0f; break;
+        case 2: /* LESS */         ps_params[2] = -1.0f; ps_params[3] =  1.0f / 510.0f; break;
+        case 4: /* LESSEQUAL */    ps_params[2] = -1.0f; ps_params[3] = -0.001f; break;
+        case 5: /* GREATER */      ps_params[2] =  1.0f; ps_params[3] =  1.0f / 510.0f; break;
+        case 6: /* NOTEQUAL */     ps_params[2] =  1.0f; ps_params[3] =  1.0f / 510.0f; break;
+        case 7: /* GREATEREQUAL */ ps_params[2] =  1.0f; ps_params[3] = -0.001f; break;
+        default: /* ALWAYS */      ps_params[2] =  0.0f; ps_params[3] = -1.0f; break;
+        }
+    } else {
+        ps_params[1] = 0.0f;
+        ps_params[2] = 0.0f;
+        ps_params[3] = -1.0f;
+    }
+    if (!xcache.ps_params_valid || memcmp(xcache.ps_params, ps_params, 16) != 0) {
+        xsdk_gpu_set_pixel_constants(SH4_X360_FRAG_PUSH, ps_params, SH4_X360_FRAG_PUSH_REGISTERS);
+        memcpy(xcache.ps_params, ps_params, 16);
+        xcache.ps_params_valid = 1;
+    }
+
+    /* Texture & Sampler */
+    XRes *tex = use_tex ? res_of(xdev->tex[0]) : NULL;
+    if (tex) tex->last_used_frame = (uint32_t)rt_frame;
+    if (tex && (tex->kind == RES_TEXTURE || tex->kind == RES_CUBE) && tex_upload_if_dirty(tex)) {
+        xcache.tex_valid = 0;
+    }
+    XsdkTexture bind_tex = (tex && tex->gpu_ready) ? tex->gpu_tex : white_tex;
+    int force_alpha_one = (psk == PS_CONST_ALPHA || (!xdev->ps && !alp_uses_tex));
+    int force_rgb_one   = (!xdev->ps && !col_uses_tex);
+    if (force_alpha_one || force_rgb_one) {
+        uint32_t sw[4] = {
+            force_rgb_one ? XSDK_CHANNEL_ONE : XSDK_CHANNEL_RED,
+            force_rgb_one ? XSDK_CHANNEL_ONE : XSDK_CHANNEL_GREEN,
+            force_rgb_one ? XSDK_CHANNEL_ONE : XSDK_CHANNEL_BLUE,
+            force_alpha_one ? XSDK_CHANNEL_ONE : XSDK_CHANNEL_ALPHA,
+        };
+        if (tex && tex->gpu_ready && !force_rgb_one) {
+            if (tex->fmt == FMT_L8 || tex->fmt == FMT_A8L8) {
+                sw[0] = sw[1] = sw[2] = XSDK_CHANNEL_RED;
+                if (!force_alpha_one) sw[3] = (tex->fmt == FMT_A8L8) ? XSDK_CHANNEL_GREEN : XSDK_CHANNEL_ONE;
+            } else if (tex->fmt == FMT_A8) {
+                sw[0] = sw[1] = sw[2] = XSDK_CHANNEL_ZERO;
+                if (!force_alpha_one) sw[3] = XSDK_CHANNEL_RED;
+            } else if (tex->fmt == FMT_X8R8G8B8 || tex->fmt == FMT_X1R5G5B5 || tex->fmt == FMT_X4R4G4B4) {
+                sw[3] = XSDK_CHANNEL_ONE;
+            }
+        }
+        xsdk_texture_swizzle(&bind_tex, sw);
+    }
+
+    uint32_t addr_u = (xdev->tss[0][13] == 3) ? XSDK_ADDRESS_CLAMP :
+                      (xdev->tss[0][13] == 2) ? XSDK_ADDRESS_MIRROR : XSDK_ADDRESS_WRAP;
+    uint32_t addr_v = (xdev->tss[0][14] == 3) ? XSDK_ADDRESS_CLAMP :
+                      (xdev->tss[0][14] == 2) ? XSDK_ADDRESS_MIRROR : XSDK_ADDRESS_WRAP;
+    uint32_t flt = (xdev->tss[0][16] == 1 && xdev->tss[0][17] == 1) ? XSDK_FILTER_POINT : XSDK_FILTER_LINEAR;
+    if (!xcache.tex_valid || xcache.tex_addr != bind_tex.address ||
+        xcache.tex_fetch0 != bind_tex.fetch[0] || xcache.tex_fetch3 != bind_tex.fetch[3] ||
+        xcache.tex_fetch4 != bind_tex.fetch[4] ||
+        xcache.samp_u != addr_u || xcache.samp_v != addr_v || xcache.samp_filter != flt) {
+        const XsdkSampler sp = {
+            .mag_filter = flt,
+            .min_filter = flt,
+            .mip_filter = XSDK_FILTER_POINT,
+            .address_u = addr_u,
+            .address_v = addr_v,
+        };
+        XsdkSamplerState sst;
+        xsdk_texture_sampler_state(&sst, &sp);
+        xsdk_gpu_set_texture(SH4_X360_FRAG_SAMPLER_0_0, &bind_tex, &sst);
+        xcache.tex_addr = bind_tex.address;
+        xcache.tex_fetch0 = bind_tex.fetch[0];
+        xcache.tex_fetch3 = bind_tex.fetch[3];
+        xcache.tex_fetch4 = bind_tex.fetch[4];
+        xcache.samp_u = addr_u;
+        xcache.samp_v = addr_v;
+        xcache.samp_filter = flt;
+        xcache.tex_valid = 1;
+    }
+
+    if ((rt_frame == 60 || rt_frame == 240 || rt_frame == 480 || rt_frame == dbg_draw_extra_frame) && frame_draws <= 10) {
+        uint32_t w0 = vbuf_mem[0], w1 = vbuf_mem[1], w2 = vbuf_mem[2], w3 = vbuf_mem[3];
+        uint32_t w4 = vbuf_mem[4], w5 = vbuf_mem[5], w6 = vbuf_mem[6], w7 = vbuf_mem[7];
+        uint32_t w8 = vbuf_mem[8], w9 = vbuf_mem[9];
+        float fx, fy, fz, fw, fr, fg, fb, fa, fu, fv;
+        memcpy(&fx, &w0, 4); memcpy(&fy, &w1, 4); memcpy(&fz, &w2, 4); memcpy(&fw, &w3, 4);
+        memcpy(&fr, &w4, 4); memcpy(&fg, &w5, 4); memcpy(&fb, &w6, 4); memcpy(&fa, &w7, 4);
+        memcpy(&fu, &w8, 4); memcpy(&fv, &w9, 4);
+        float lx = fx, ly = fy, lu = fu, lv = fv;
+        if (shade_verts >= 4) {
+            uint32_t base = (shade_verts - 1u) * 10u;
+            uint32_t lw0 = vbuf_mem[base + 0], lw1 = vbuf_mem[base + 1], lw8 = vbuf_mem[base + 8], lw9 = vbuf_mem[base + 9];
+            memcpy(&lx, &lw0, 4); memcpy(&ly, &lw1, 4); memcpy(&lu, &lw8, 4); memcpy(&lv, &lw9, 4);
+        }
+        rt_log("DBG DRAW f=%d #%d pt=%u nv=%u np=%u idx=%d rhw=%d vsf=%d ps=%u(k=%u,a=%.2f) tss=%u/%u tf=%08X useT=%d tex=%08X(%ux%u) cull=%u z=%u/%u/%u bl=%u(%u,%u,%u) cwe=%X vp=%.0f,%.0f,%.0f,%.0f v0=(%.2f,%.2f,%.2f,%.2f rgba=%.2f,%.2f,%.2f,%.2f uv=%.2f,%.2f) vL=(%.2f,%.2f uv=%.2f,%.2f)",
+               rt_frame, frame_draws, pt, shade_verts, n_prims, idx_va != 0, rhw, (vs && vs->has_func) ? 1 : 0,
+               xdev->ps, psk, ps_a, cop, aop, tf, use_tex, bind_tex.address, tex ? tex->w : 1, tex ? tex->h : 1,
+               xdev->rs[22], xdev->rs[7], xdev->rs[14], xdev->rs[23], xdev->rs[27], xdev->rs[19], xdev->rs[20], xdev->rs[171],
+               cwe, vpx, vpy, vpw, vph, fx, fy, fz, fw, fr, fg, fb, fa, fu, fv, lx, ly, lu, lv);
+    }
+    xsdk_gpu_set_vertices(0, vbuf_addr, vbytes);
+    uint32_t xpt = xsdk_prim_type(pt);
+
+    if (idx_va) {
+        uint32_t ib_addr = 0;
+        if (idx_32) {
+            volatile uint32_t *io = xenos_scratch_alloc(n_idx * 4u, &ib_addr);
+            for (uint32_t k = 0; k < n_idx; k++) {
+                uint32_t idx = rd_u32le(ib_ptr + k * 4u);
+                idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                if (idx >= n_verts) idx = n_verts - 1;
+                io[k] = use_remap ? (uint32_t)vtx_remap[idx] : (idx - vtx_lo);
+            }
+            xsdk_gpu_invalidate(ib_addr, n_idx * 4u);
+        } else {
+            volatile uint32_t *io = xenos_scratch_alloc(n_idx * 2u, &ib_addr);
+            if (have_ib16_cache) {
+                write_gpu_words(io, remap_ib16, n_idx * 2u);
+            } else {
+                uint32_t pairs = n_idx >> 1;
+                for (uint32_t p = 0; p < pairs; p++) {
+                    uint32_t i0 = rd_u16le(ib_ptr + p * 4u);
+                    uint32_t i1 = rd_u16le(ib_ptr + p * 4u + 2u);
+                    i0 = (i0 >= min_vtx) ? (i0 - min_vtx) : 0; if (i0 >= n_verts) i0 = n_verts - 1;
+                    i1 = (i1 >= min_vtx) ? (i1 - min_vtx) : 0; if (i1 >= n_verts) i1 = n_verts - 1;
+                    uint16_t a0 = use_remap ? vtx_remap[i0] : (uint16_t)(i0 - vtx_lo);
+                    uint16_t a1 = use_remap ? vtx_remap[i1] : (uint16_t)(i1 - vtx_lo);
+                    io[p] = ((uint32_t)a0 << 16) | (uint32_t)a1;
+                }
+                if (n_idx & 1u) {
+                    uint32_t i0 = rd_u16le(ib_ptr + (n_idx - 1u) * 2u);
+                    i0 = (i0 >= min_vtx) ? (i0 - min_vtx) : 0; if (i0 >= n_verts) i0 = n_verts - 1;
+                    uint16_t a0 = use_remap ? vtx_remap[i0] : (uint16_t)(i0 - vtx_lo);
+                    io[pairs] = ((uint32_t)a0 << 16);
+                }
+                xsdk_gpu_invalidate(ib_addr, ((n_idx * 2u) + 3u) & ~3u);
+            }
+        }
+        /* Xenos 单次 draw_indexed 最多 65535 个索引 */
+        uint32_t esz = idx_32 ? 4u : 2u;
+        uint32_t max_chunk = (xpt == XSDK_PRIMITIVE_TRIANGLE_LIST) ? 65532u : 65535u;
+        for (uint32_t off = 0; off < n_idx; ) {
+            uint32_t chunk = n_idx - off;
+            if (chunk > max_chunk) chunk = max_chunk;
+            xsdk_gpu_draw_indexed(xpt, ib_addr + off * esz, chunk, idx_32 != 0);
+            off += chunk;
+            if (xpt != XSDK_PRIMITIVE_TRIANGLE_LIST) break;
+        }
+    } else {
+        xsdk_gpu_draw(xpt, prim_verts(pt, n_prims));
+    }
+    rt_dirty = 1;
+    if (xdev && xdev->rt == xdev->backbuffer) bb_dirty_in_edram = 1;
+}
+
+/* ---- D3DCAPS8 (big-endian safe) ---- */
+static void fill_caps(uint32_t c) {
+    if (!c) return;
+    memset(GPTR(c), 0, 296);
+    uint32_t v[53] = {0};
+    v[0] = 1;                     /* D3DDEVTYPE_HAL */
+    v[2] = 0x20000;               /* Caps */
+    v[3] = 0x20000000 | 0x40000000;
+    v[5] = 0x80000000u | 1 | 2;
+    v[7] = 0x10 | 0x40 | 0x80 | 0x200 | 0x400 | 0x2000 | 0x4000 | 0x10000 | 0x80000 | 0x100000;
+    v[8] = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800;
+    v[9] = 0x1 | 0x10 | 0x80 | 0x100 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x100000 | 0x200000;
+    v[10] = v[13] = 0xFF;
+    v[11] = v[12] = 0x1FFF;
+    v[14] = 0x8 | 0x200 | 0x4000 | 0x80000;
+    v[15] = 0x1 | 0x4 | 0x8 | 0x40 | 0x400 | 0x800 | 0x4000 | 0x8000 | 0x10000;
+    v[16] = v[17] = v[18] = 0x0100 | 0x0200 | 0x0400 | 0x010000 | 0x020000 | 0x01000000 | 0x02000000;
+    v[19] = v[20] = v[21] = 0x1F;
+    v[22] = v[23] = 2048;
+    v[24] = 512;
+    v[25] = 8192;
+    v[26] = 2048;
+    v[27] = 8;
+    v[28] = f2u(1e10f);
+    v[29] = f2u(-1e8f); v[30] = f2u(-1e8f); v[31] = f2u(1e8f); v[32] = f2u(1e8f);
+    v[34] = 0xFF;
+    v[35] = 8 | 0x80000;
+    v[36] = 0x3FFFFFF;
+    v[37] = 8;
+    v[38] = 4;
+    v[39] = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40;
+    v[40] = 8;
+    v[41] = 6;
+    v[42] = 4;
+    v[43] = 0;
+    v[44] = f2u(64.0f);
+    v[45] = 65535;
+    v[46] = 65535;
+    v[47] = 16;
+    v[48] = 256;
+    v[49] = 0xFFFE0101u;          /* vs_1_1 */
+    v[50] = 96;
+    v[51] = 0xFFFF0101u;          /* ps_1_1 */
+    v[52] = f2u(8.0f);
+    for (int i = 0; i < 53; i++) MEM32_W(c + (uint32_t)(i * 4), v[i]);
+}
+
+/* ---- device defaults & reset ---- */
+static void set_defaults(int autodepth) {
+    memset(xdev->rs, 0, sizeof xdev->rs);
+    uint32_t *rs = xdev->rs;
+    rs[7] = (uint32_t)autodepth;
+    rs[8] = 3; rs[9] = 2; rs[14] = 1; rs[16] = 1;
+    rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[23] = 4; rs[25] = 8;
+    rs[37] = f2u(1.0f); rs[38] = f2u(1.0f);
+    rs[53] = rs[54] = rs[55] = 1; rs[56] = 8;
+    rs[58] = rs[59] = rs[60] = 0xFFFFFFFFu;
+    rs[136] = rs[137] = rs[141] = rs[142] = rs[145] = 1;
+    rs[146] = 2;
+    rs[154] = rs[158] = f2u(1.0f);
+    rs[162] = 0xFFFFFFFFu;
+    rs[166] = f2u(64.0f);
+    rs[168] = 0xF;
+    rs[171] = 1;
+    for (int s = 0; s < MAX_STAGES; s++) {
+        uint32_t *t = xdev->tss[s];
+        memset(t, 0, TSS_COUNT * 4);
+        t[1] = s ? 1 : 4;
+        t[2] = 2; t[3] = 1;
+        t[4] = s ? 1 : 2;
+        t[5] = 2; t[6] = 1;
+        t[11] = (uint32_t)s;
+        t[13] = t[14] = t[25] = 1;
+        t[16] = t[17] = 1;
+        t[21] = 1;
+        t[26] = t[27] = t[28] = 1;
+        memcpy(xdev->texm[s], identity16, 64);
+    }
+    for (int i = 0; i < 4; i++) memcpy(xdev->world[i], identity16, 64);
+    memcpy(xdev->view, identity16, 64);
+    memcpy(xdev->proj, identity16, 64);
+    memset(xdev->material, 0, sizeof xdev->material);
+    memset(xdev->light_on, 0, sizeof xdev->light_on);
+    memset(xdev->tex, 0, sizeof xdev->tex);
+    memset(xdev->stream, 0, sizeof xdev->stream);
+    xdev->ib = xdev->vs = xdev->ps = 0;
+}
+
+static void device_reset(uint32_t pp) {
+    uint32_t w = pp ? MEM32(pp) : 0;
+    uint32_t h = pp ? MEM32(pp + 4) : 0;
+    if (!w || !h) { w = rt_res_w ? rt_res_w : disp_w; h = rt_res_h ? rt_res_h : disp_h; }
+    xdev->bb_w = w;
+    xdev->bb_h = h;
+    if (xdev->rt) { res_release(xdev->rt); xdev->rt = 0; }
+    if (xdev->ds) { res_release(xdev->ds); xdev->ds = 0; }
+    if (xdev->backbuffer) res_release(xdev->backbuffer);
+    if (xdev->autodepth) res_release(xdev->autodepth);
+    xdev->backbuffer = res_surface(w, h, FMT_A8R8G8B8, 1, 0);
+    xdev->autodepth = (!pp || MEM32(pp + 32)) ? res_surface(w, h, (pp && MEM32(pp + 36)) ? MEM32(pp + 36) : FMT_D24S8, 0, 1) : 0;
+    xdev->rt = xdev->backbuffer;
+    res_addref(xdev->rt);
+    xdev->ds = xdev->autodepth;
+    if (xdev->ds) res_addref(xdev->ds);
+    set_defaults(xdev->autodepth != 0);
+    xdev->vp_x = 0.0f; xdev->vp_y = 0.0f;
+    xdev->vp_w = (float)w; xdev->vp_h = (float)h;
+    xdev->vp_minz = 0.0f; xdev->vp_maxz = 1.0f;
+    target_bound = 0;
+    rt_dirty = 0;
+    bb_dirty_in_edram = 0;
+    bb_saved = 0;
+    xcache_invalidate();
+}
+
+/* ---- StateBlock 状态块录制与回放 ---- */
+typedef struct {
+    uint8_t rs[RS_COUNT];
+    uint8_t tss[MAX_STAGES][TSS_COUNT];
+    uint8_t tex[MAX_STAGES];
+    uint8_t vs, ps;
+} SbMask;
+
+typedef struct {
+    SbMask mask;
+    uint8_t rs_list[RS_COUNT];
+    uint16_t n_rs;
+    uint8_t tss_s[MAX_STAGES * TSS_COUNT];
+    uint8_t tss_i[MAX_STAGES * TSS_COUNT];
+    uint16_t n_tss;
+    uint8_t tex_list[MAX_STAGES];
+    uint8_t n_tex;
+    uint32_t rs[RS_COUNT];
+    uint32_t tss[MAX_STAGES][TSS_COUNT];
+    uint32_t tex[MAX_STAGES];
+    uint32_t vs, ps;
+} XStateBlock;
+
+static XStateBlock *sb_blocks[512];
+static XDev sb_scratch, *sb_real;
+static SbMask sb_rec_mask;
+static int sb_recording;
+#define SB_MARK(field) do { if (sb_recording) sb_rec_mask.field = 1; } while (0)
+
+static void sb_xfer(XStateBlock *b, int apply) {
+    if (apply) {
+        for (uint16_t k = 0; k < b->n_rs; k++) {
+            uint8_t idx = b->rs_list[k];
+            xdev->rs[idx] = b->rs[idx];
+        }
+        for (uint16_t k = 0; k < b->n_tss; k++) {
+            uint8_t s = b->tss_s[k], idx = b->tss_i[k];
+            xdev->tss[s][idx] = b->tss[s][idx];
+        }
+        for (uint8_t k = 0; k < b->n_tex; k++) {
+            uint8_t s = b->tex_list[k];
+            uint32_t nt = (b->tex[s] && res_of(b->tex[s])) ? b->tex[s] : 0;
+            if (nt) res_addref(nt);
+            res_release(xdev->tex[s]);
+            xdev->tex[s] = nt;
+        }
+        if (b->mask.vs) xdev->vs = b->vs;
+        if (b->mask.ps) xdev->ps = b->ps;
+    } else {
+        for (uint16_t k = 0; k < b->n_rs; k++) {
+            uint8_t idx = b->rs_list[k];
+            b->rs[idx] = xdev->rs[idx];
+        }
+        for (uint16_t k = 0; k < b->n_tss; k++) {
+            uint8_t s = b->tss_s[k], idx = b->tss_i[k];
+            b->tss[s][idx] = xdev->tss[s][idx];
+        }
+        for (uint8_t k = 0; k < b->n_tex; k++) {
+            uint8_t s = b->tex_list[k];
+            b->tex[s] = xdev->tex[s];
+        }
+        if (b->mask.vs) b->vs = xdev->vs;
+        if (b->mask.ps) b->ps = xdev->ps;
+    }
+}
+
+static uint32_t sb_new(const SbMask *m) {
+    for (uint32_t i = 1; i < 512; i++) {
+        if (!sb_blocks[i]) {
+            XStateBlock *b = calloc(1, sizeof *b);
+            if (!b) return 0;
+            if (m) b->mask = *m;
+            else memset(&b->mask, 1, sizeof b->mask);
+            for (int r = 0; r < RS_COUNT; r++)
+                if (b->mask.rs[r]) b->rs_list[b->n_rs++] = (uint8_t)r;
+            for (int s = 0; s < MAX_STAGES; s++) {
+                for (int t = 0; t < TSS_COUNT; t++)
+                    if (b->mask.tss[s][t]) { b->tss_s[b->n_tss] = (uint8_t)s; b->tss_i[b->n_tss++] = (uint8_t)t; }
+                if (b->mask.tex[s]) b->tex_list[b->n_tex++] = (uint8_t)s;
+            }
+            sb_xfer(b, 0);
+            sb_blocks[i] = b;
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* ---- IDirect3DDevice8 ---- */
+METHOD(dev_QueryInterface, 3) { MEM32_W(ARG(2), THIS); return 0; }
+METHOD(dev_AddRef, 1) { return 1; }
+METHOD(dev_Release, 1) { return 0; }
+METHOD(dev_TestCooperativeLevel, 1) { return 0; }
+METHOD(dev_GetAvailableTextureMem, 1) { return 200u << 20; }
+METHOD(dev_ResourceManagerDiscardBytes, 2) { return 0; }
+METHOD(dev_GetDirect3D, 2) { MEM32_W(ARG(1), d3d_obj); return 0; }
+METHOD(dev_GetDeviceCaps, 2) { fill_caps(ARG(1)); return 0; }
+METHOD(dev_GetDisplayMode, 2) {
+    uint32_t m = ARG(1);
+    MEM32_W(m + 0, xdev->bb_w);
+    MEM32_W(m + 4, xdev->bb_h);
+    MEM32_W(m + 8, 60);
+    MEM32_W(m + 12, FMT_X8R8G8B8);
+    return 0;
+}
+METHOD(dev_GetCreationParameters, 2) {
+    uint32_t p = ARG(1);
+    MEM32_W(p + 0, 0);
+    MEM32_W(p + 4, 1);
+    MEM32_W(p + 8, 0x00010001u);
+    MEM32_W(p + 12, 0x40);
+    return 0;
+}
+METHOD(dev_SetCursorProperties, 4) { return 0; }
+METHOD(dev_SetCursorPosition, 4) { return 0; }
+METHOD(dev_ShowCursor, 2) { return 0; }
+METHOD(dev_Reset, 2) { device_reset(ARG(1)); return 0; }
+
+METHOD(dev_Present, 5) {
+    rt_frame++;
+    rt_pump_events();
+
+    {
+        static struct timeval perf_t0;
+        static int perf_f0;
+        static uint32_t int_draws, int_vs_verts, int_tex_up, int_swraps;
+        static uint64_t int_vs_insts;
+        int_draws += (uint32_t)frame_draws;
+        int_vs_verts += frame_vs_verts;
+        int_vs_insts += frame_vs_insts;
+        int_tex_up += frame_tex_uploads;
+        int_swraps += frame_scratch_wraps;
+        if (rt_frame <= 3) {
+            rt_log("x360 Present f=%d xenos=%d draws=%d vs_vtx=%u tex_up=%u heap=%uMB",
+                   rt_frame, xenos_ready, frame_draws, frame_vs_verts, frame_tex_uploads, rt_heap_used() >> 20);
+            if (rt_frame == 1) { gettimeofday(&perf_t0, NULL); perf_f0 = rt_frame; }
+        } else if ((rt_frame - perf_f0) >= 120) {
+            struct timeval now;
+            gettimeofday(&now, NULL);
+            double dt = (double)(now.tv_sec - perf_t0.tv_sec) + (double)(now.tv_usec - perf_t0.tv_usec) * 1e-6;
+            int df = rt_frame - perf_f0;
+            double fps = dt > 0.001 ? ((double)df / dt) : 0.0;
+            uint32_t avg_inst = int_vs_verts ? (uint32_t)(int_vs_insts / int_vs_verts) : 0;
+            rt_log("X360 PERF f=%d fps=%.1f draws/f=%u vs_vtx/f=%u inst/v=%u tex_up=%u swraps=%u",
+                   rt_frame, fps, int_draws / (uint32_t)df, int_vs_verts / (uint32_t)df,
+                   avg_inst, int_tex_up, int_swraps);
+            perf_t0 = now;
+            perf_f0 = rt_frame;
+            int_draws = int_vs_verts = int_tex_up = int_swraps = 0;
+            int_vs_insts = 0;
+        }
+        static int prev_frame_draws = 0, dbg_low_cnt = 0;
+        if (rt_frame > 1000 && prev_frame_draws >= 15 && frame_draws > 0 && frame_draws <= 6 && dbg_low_cnt < 3) {
+            dbg_low_cnt++;
+            dbg_draw_extra_frame = rt_frame + 2;
+        }
+        prev_frame_draws = frame_draws;
+        frame_draws = 0;
+        frame_vs_verts = frame_tex_uploads = frame_scratch_wraps = 0;
+        frame_vs_insts = 0;
+    }
+
+    if (!xenos_ready) {
+        usleep(16000);
+        return 0;
+    }
+
+    /* 若当前还挂在离屏 RT，先 Resolve 回纹理再切回主帧缓冲 */
+    if (xdev->rt != xdev->backbuffer) {
+        xenos_flush_offscreen_rt();
+        target_bound = 0;
+    }
+
+    uint32_t fb_addr = 0;
+    if (emu_present) {
+        fb_addr = emu_fb_addr[emu_fb_idx];
+    } else {
+        NTSTATUS st = xsdk_present_begin(&fb_addr, 5000);
+        if (!NT_SUCCESS(st)) {
+            rt_log("x360 Present: xsdk_present_begin failed 0x%08X", (unsigned)st);
+            return 0;
+        }
+    }
+
+    if (!target_bound) {
+        cur_rt_w = disp_w;
+        cur_rt_h = disp_h;
+        xsdk_gpu_set_target(disp_w, disp_h);
+        target_bound = 1;
+        xcache_invalidate();
+    }
+    if (bb_saved) xenos_restore_bb_if_saved();
+
+    if (gamma_boost > 0.01f) {
+        float b = gamma_boost > 1.0f ? 1.0f : gamma_boost;
+        xenos_ensure_shaders();
+        X360Vtx quad[4] = {
+            { -1.0f,  1.0f, 0.0f, 1.0f, b, b, b, 1.0f, 0.0f, 0.0f },
+            {  1.0f,  1.0f, 0.0f, 1.0f, b, b, b, 1.0f, 1.0f, 0.0f },
+            { -1.0f, -1.0f, 0.0f, 1.0f, b, b, b, 1.0f, 0.0f, 1.0f },
+            {  1.0f, -1.0f, 0.0f, 1.0f, b, b, b, 1.0f, 1.0f, 1.0f },
+        };
+        uint32_t qaddr = 0;
+        volatile uint32_t *qmem = xenos_scratch_alloc((uint32_t)sizeof quad, &qaddr);
+        write_gpu_words(qmem, quad, (uint32_t)sizeof quad);
+
+        xsdk_gpu_set_viewport(0.0f, 0.0f, (float)disp_w, (float)disp_h, 0.0f, 1.0f);
+        xsdk_gpu_set_scissor(0, 0, disp_w, disp_h);
+        XsdkDepthStencil ds = { .depth_test = false, .depth_write = false, .depth_compare = XSDK_COMPARE_ALWAYS };
+        XsdkDepthStencilState dss;
+        xsdk_gpu_depth_stencil_state(&dss, &ds);
+        xsdk_gpu_set_depth_stencil(&dss);
+        XsdkBlend bl = {
+            .color_source = XSDK_BLEND_DST_COLOR, .color_dest = XSDK_BLEND_ONE, .color_op = XSDK_BLEND_OP_ADD,
+            .alpha_source = XSDK_BLEND_ZERO, .alpha_dest = XSDK_BLEND_ONE, .alpha_op = XSDK_BLEND_OP_ADD,
+            .write_mask = XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE,
+        };
+        XsdkBlendState bls;
+        xsdk_gpu_blend_state(&bls, &bl);
+        xsdk_gpu_set_blend(&bls);
+        XsdkRaster rs = { .cull = XSDK_CULL_NONE, .front_clockwise = true, .fill = XSDK_FILL_SOLID };
+        XsdkRasterState rss;
+        xsdk_gpu_raster_state(&rss, &rs);
+        xsdk_gpu_set_raster(&rss);
+        const float pparams[4] = { 1.0f, 0.0f, 0.0f, -1.0f };
+        xsdk_gpu_set_vertex_constants(SH4_X360_VERT_PUSH, identity16, SH4_X360_VERT_PUSH_REGISTERS);
+        xsdk_gpu_set_pixel_constants(SH4_X360_FRAG_PUSH, pparams, SH4_X360_FRAG_PUSH_REGISTERS);
+        xsdk_gpu_set_texture(SH4_X360_FRAG_SAMPLER_0_0, &white_tex, &point_clamp_sampler);
+        xsdk_gpu_set_vertices(0, qaddr, (uint32_t)sizeof quad);
+        xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
+    }
+
+    xsdk_gpu_set_resolve_clears(true, true);
+    xsdk_gpu_set_depth_clear(1.0f, 0);
+    xsdk_gpu_resolve(fb_addr, disp_w, disp_h, last_clear_argb);
+    if (emu_present) {
+        static int dbg_late_fb = 0;
+        int force_fb = (rt_frame == 60 || rt_frame == 240 || rt_frame == 480 || rt_frame == 1800);
+        int sample_late = (rt_frame > 900 && (rt_frame % 300 == 0) && dbg_late_fb < 3);
+        if (force_fb || sample_late) {
+            xsdk_gpu_wait(xsdk_gpu_fence(), 2000);
+            volatile const uint32_t *p = emu_fb[emu_fb_idx];
+            uint32_t total = disp_w * disp_h;
+            uint32_t nonblack = 0, first_nb = 0, p0 = p[0];
+            for (uint32_t i = 0; i < total; i += 7) {
+                uint32_t v = p[i];
+                if ((v & 0xFFFFFF00u) != 0 && (v & 0x00FFFFFFu) != 0) {
+                    nonblack++;
+                    if (!first_nb) first_nb = v;
+                }
+            }
+            if (force_fb || nonblack == 0) {
+                rt_log("DBG FB f=%d addr=%08X p0=%08X nonblack=%u first_nb=%08X clear=%08X",
+                       rt_frame, fb_addr, p0, nonblack, first_nb, last_clear_argb);
+            }
+            if (rt_frame > 900 && nonblack == 0 && dbg_late_fb < 3) {
+                dbg_late_fb++;
+                dbg_draw_extra_frame = rt_frame + 1;
+            }
+        }
+        uint32_t dummy[16] = {0};
+        (void)xsdk_gpu_swap(emu_fb[emu_fb_idx], disp_w, disp_h, dummy);
+        bank_fence[cur_bank] = xsdk_gpu_fence();
+        emu_fb_idx ^= 1u;
+    } else {
+        bank_fence[cur_bank] = xsdk_gpu_fence();
+        xsdk_present_end();
+    }
+
+    /* 切换至下一块双缓冲 scratch，并等待上一次使用该缓冲的 GPU fence 完成 */
+    cur_bank ^= 1u;
+    if (bank_fence[cur_bank]) {
+        xsdk_gpu_wait(bank_fence[cur_bank], 2000);
+        bank_fence[cur_bank] = 0;
+    }
+    drain_tex_free_bank(cur_bank);
+    scratch_pos = 0;
+    target_bound = 0;
+    rt_dirty = 0;
+    bb_dirty_in_edram = 0;
+    bb_saved = 0;
+    xcache_invalidate();
+    return 0;
+}
+
+METHOD(dev_GetBackBuffer, 4) {
+    res_addref(xdev->backbuffer);
+    MEM32_W(ARG(3), xdev->backbuffer);
+    return 0;
+}
+METHOD(dev_GetRasterStatus, 2) {
+    MEM32_W(ARG(1) + 0, 1);
+    MEM32_W(ARG(1) + 4, 0);
+    return 0;
+}
+METHOD(dev_SetGammaRamp, 3) {
+    uint32_t p = ARG(2);
+    if (!p) return 0;
+    for (int i = 0; i < 256; i++) {
+        gamma_ramp[0][i] = MEM16(p + 0    + (uint32_t)(i * 2));
+        gamma_ramp[1][i] = MEM16(p + 512  + (uint32_t)(i * 2));
+        gamma_ramp[2][i] = MEM16(p + 1024 + (uint32_t)(i * 2));
+    }
+    int mid = (int)(gamma_ramp[0][128] >> 8);
+    float boost = (mid - 128) / 64.0f;
+    if (boost < 0.0f) boost = 0.0f;
+    if (boost > 1.0f) boost = 1.0f;
+    gamma_boost = boost;
+    return 0;
+}
+METHOD(dev_GetGammaRamp, 2) {
+    uint32_t p = ARG(1);
+    if (!p) return 0;
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < 256; i++)
+            MEM16_W(p + (uint32_t)(c * 512 + i * 2), gamma_ramp[c][i]);
+    return 0;
+}
+METHOD(dev_CreateTexture, 8) {
+    uint32_t o = res_texture(ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), 0);
+    MEM32_W(ARG(7), o);
+    return o ? 0 : D3DERR_INVALIDCALL;
+}
+METHOD(dev_CreateCubeTexture, 7) {
+    uint32_t o = res_texture(ARG(1), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), 1);
+    MEM32_W(ARG(6), o);
+    return o ? 0 : D3DERR_INVALIDCALL;
+}
+METHOD(dev_CreateVertexBuffer, 6) {
+    MEM32_W(ARG(5), res_buffer(RES_VB, ARG(1), ARG(2), ARG(3), ARG(4)));
+    return 0;
+}
+METHOD(dev_CreateIndexBuffer, 6) {
+    MEM32_W(ARG(5), res_buffer(RES_IB, ARG(1), ARG(2), ARG(3), ARG(4)));
+    return 0;
+}
+METHOD(dev_CreateRenderTarget, 7) {
+    MEM32_W(ARG(6), res_surface(ARG(1), ARG(2), ARG(3), 1, 0));
+    return 0;
+}
+METHOD(dev_CreateDepthStencilSurface, 6) {
+    MEM32_W(ARG(5), res_surface(ARG(1), ARG(2), ARG(3), 0, 1));
+    return 0;
+}
+METHOD(dev_CreateImageSurface, 5) {
+    MEM32_W(ARG(4), res_surface(ARG(1), ARG(2), ARG(3), 0, 0));
+    return 0;
+}
+static void xenos_blit_tex(const XsdkTexture *tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!xenos_ready || !tex || !w || !h) return;
+    xenos_ensure_target();
+    xenos_ensure_shaders();
+    X360Vtx quad[4] = {
+        { -1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f },
+        {  1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f },
+        { -1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f },
+        {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f },
+    };
+    uint32_t qaddr = 0;
+    volatile uint32_t *qmem = xenos_scratch_alloc((uint32_t)sizeof quad, &qaddr);
+    write_gpu_words(qmem, quad, (uint32_t)sizeof quad);
+
+    xsdk_gpu_set_viewport((float)x, (float)y, (float)w, (float)h, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(x, y, w, h);
+    XsdkDepthStencil ds = { .depth_test = false, .depth_write = false, .depth_compare = XSDK_COMPARE_ALWAYS };
+    XsdkDepthStencilState dss;
+    xsdk_gpu_depth_stencil_state(&dss, &ds);
+    xsdk_gpu_set_depth_stencil(&dss);
+    XsdkBlend bl = {
+        .color_source = XSDK_BLEND_ONE, .color_dest = XSDK_BLEND_ZERO, .color_op = XSDK_BLEND_OP_ADD,
+        .alpha_source = XSDK_BLEND_ONE, .alpha_dest = XSDK_BLEND_ZERO, .alpha_op = XSDK_BLEND_OP_ADD,
+        .write_mask = XSDK_WRITE_ALL,
+    };
+    XsdkBlendState bls;
+    xsdk_gpu_blend_state(&bls, &bl);
+    xsdk_gpu_set_blend(&bls);
+    XsdkRaster rs = { .cull = XSDK_CULL_NONE, .front_clockwise = true, .fill = XSDK_FILL_SOLID };
+    XsdkRasterState rss;
+    xsdk_gpu_raster_state(&rss, &rs);
+    xsdk_gpu_set_raster(&rss);
+    const float pparams[4] = { 1.0f, 0.0f, 0.0f, -1.0f };
+    xsdk_gpu_set_vertex_constants(SH4_X360_VERT_PUSH, identity16, SH4_X360_VERT_PUSH_REGISTERS);
+    xsdk_gpu_set_pixel_constants(SH4_X360_FRAG_PUSH, pparams, SH4_X360_FRAG_PUSH_REGISTERS);
+    xsdk_gpu_set_texture(SH4_X360_FRAG_SAMPLER_0_0, tex, &point_clamp_sampler);
+    xsdk_gpu_set_vertices(0, qaddr, (uint32_t)sizeof quad);
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
+    rt_dirty = 1;
+    if (xdev && xdev->rt == xdev->backbuffer) bb_dirty_in_edram = 1;
+    xcache.vp_valid = xcache.depth_valid = xcache.blend_valid = xcache.raster_valid = 0;
+    xcache.mvp_valid = xcache.ps_params_valid = xcache.tex_valid = 0;
+}
+
+METHOD(dev_CopyRects, 6) {
+    XRes *src = res_of(ARG(1)), *dst = res_of(ARG(4));
+    uint32_t prects = ARG(2), crects = ARG(3), ppts = ARG(5);
+    if (!src || !dst) return 0;
+    if (xenos_ready && (src->is_rt || dst->is_rt)) {
+        XRes *sp = (src->parent && (src->parent->usage & 1) && src->parent->gpu_ready) ? src->parent : NULL;
+        XRes *dp = (dst->parent && (dst->parent->usage & 1) && dst->parent->gpu_ready) ? dst->parent : NULL;
+        int path = 0;
+        if (src->obj == xdev->rt && dp) {
+            /* 从当前 eDRAM RT (如 backbuffer) 直接 Resolve 到目标 RT 纹理 */
+            xenos_ensure_target();
+            uint32_t cur_pitch = (cur_rt_w + 31u) & ~31u;
+            if (dp->gpu_tex.pitch == cur_pitch && dp->h <= cur_rt_h) {
+                xsdk_gpu_set_resolve_clears(false, false);
+                xsdk_gpu_resolve_texture(&dp->gpu_tex, 0);
+                xsdk_gpu_set_resolve_clears(true, true);
+                target_bound = 0;
+                xcache_invalidate();
+                path = 1;
+            } else {
+                path = -1;
+            }
+        } else if (sp && dst->obj == xdev->rt) {
+            /* 从 RT 纹理 Blit 回当前 eDRAM RT */
+            if (dst->obj == xdev->backbuffer) bb_saved = 0;
+            xenos_blit_tex(&sp->gpu_tex, 0, 0, cur_rt_w, cur_rt_h);
+            path = 2;
+        } else if (src->mem && dp && src->w == dst->w && src->h == dst->h &&
+                   (src->fmt == FMT_A8R8G8B8 || src->fmt == FMT_X8R8G8B8)) {
+            /* 从 CPU 表面上传到 GPU RT 纹理（小端 BGRA -> 大端 ARGB） */
+            uint32_t total = src->w * src->h * 4u;
+            uint32_t *tmp = (uint32_t *)ensure_stage_buf(total);
+            if (tmp) {
+                const uint8_t *sb = (const uint8_t *)GPTR(src->mem);
+                for (uint32_t y = 0; y < src->h; y++) {
+                    const uint8_t *sr = sb + y * src->pitch;
+                    uint32_t *dr = tmp + y * src->w;
+                    for (uint32_t x = 0; x < src->w; x++) dr[x] = rd_u32le(sr + x * 4u);
+                }
+                xsdk_texture_upload(&dp->gpu_tex, 0, tmp, src->w * 4u);
+                xsdk_gpu_invalidate(dp->gpu_tex.address, dp->gpu_tex.size_bytes);
+                xcache.tex_valid = 0;
+                path = 3;
+            }
+        }
+        static int dbg_cr = 0, dbg_cr_fail = 0;
+        if (dbg_cr < 15 || (path <= 0 && dbg_cr_fail < 5)) {
+            if (dbg_cr < 15) dbg_cr++;
+            if (path <= 0) dbg_cr_fail++;
+            rt_log("DBG COPYRECTS#%d f=%d path=%d src=%08X(%ux%u rt=%d p=%d) dst=%08X(%ux%u rt=%d p=%d tex=%08X) nr=%u",
+                   dbg_cr, rt_frame, path, src->obj, src->w, src->h, src->is_rt, sp != NULL,
+                   dst->obj, dst->w, dst->h, dst->is_rt, dp != NULL, dp ? dp->gpu_tex.address : 0u, crects);
+        }
+        if (path > 0) return 0;
+    }
+    if (src->mem && !dst->mem && !dst->is_rt && !dst->is_depth)
+        dst->mem = galloc_try(dst->size);
+    if (src->mem && dst->mem) {
+        int bpp, block;
+        fmt_metrics(src->fmt, &bpp, &block);
+        uint32_t n = (prects && crects) ? crects : 1;
+        for (uint32_t i = 0; i < n; i++) {
+            int32_t sx0 = prects ? (int32_t)MEM32(prects + i * 16 + 0) : 0;
+            int32_t sy0 = prects ? (int32_t)MEM32(prects + i * 16 + 4) : 0;
+            int32_t sx1 = prects ? (int32_t)MEM32(prects + i * 16 + 8) : (int32_t)src->w;
+            int32_t sy1 = prects ? (int32_t)MEM32(prects + i * 16 + 12) : (int32_t)src->h;
+            int32_t dx0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 0) : sx0;
+            int32_t dy0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 4) : sy0;
+            if (sx0 < 0) { dx0 -= sx0; sx0 = 0; }
+            if (sy0 < 0) { dy0 -= sy0; sy0 = 0; }
+            if (dx0 < 0) { sx0 -= dx0; dx0 = 0; }
+            if (dy0 < 0) { sy0 -= dy0; dy0 = 0; }
+            int32_t rw = sx1 - sx0, rh = sy1 - sy0;
+            if (sx0 + rw > (int32_t)src->w) rw = (int32_t)src->w - sx0;
+            if (sy0 + rh > (int32_t)src->h) rh = (int32_t)src->h - sy0;
+            if (dx0 + rw > (int32_t)dst->w) rw = (int32_t)dst->w - dx0;
+            if (dy0 + rh > (int32_t)dst->h) rh = (int32_t)dst->h - dy0;
+            if (rw <= 0 || rh <= 0) continue;
+            const uint8_t *sp = (const uint8_t *)GPTR(src->mem);
+            uint8_t *dp = (uint8_t *)GPTR(dst->mem);
+            if (block) {
+                int32_t bx0 = sx0 / 4, by0 = sy0 / 4, dbx0 = dx0 / 4, dby0 = dy0 / 4;
+                int32_t bw = (rw + 3) / 4, bh = (rh + 3) / 4;
+                uint32_t bsz = (uint32_t)block;
+                for (int32_t y = 0; y < bh; y++)
+                    memcpy(dp + (uint32_t)(dby0 + y) * dst->pitch + (uint32_t)dbx0 * bsz,
+                           sp + (uint32_t)(by0 + y) * src->pitch + (uint32_t)bx0 * bsz, (size_t)bw * bsz);
+            } else {
+                uint32_t ubpp = (uint32_t)bpp;
+                for (int32_t y = 0; y < rh; y++)
+                    memcpy(dp + (uint32_t)(dy0 + y) * dst->pitch + (uint32_t)dx0 * ubpp,
+                           sp + (uint32_t)(sy0 + y) * src->pitch + (uint32_t)sx0 * ubpp, (size_t)rw * ubpp);
+            }
+        }
+        dst->dirty = 1;
+        if (dst->parent && dst->face == 0 && dst->level == 0) dst->parent->dirty = 1;
+    }
+    return 0;
+}
+METHOD(dev_UpdateTexture, 3) {
+    XRes *src = res_of(ARG(1)), *dst = res_of(ARG(2));
+    if (src && dst && src->mem && dst->mem && src->size == dst->size) {
+        memcpy(GPTR(dst->mem), GPTR(src->mem), dst->size);
+        dst->dirty = 1;
+    }
+    return 0;
+}
+METHOD(dev_GetFrontBuffer, 2) {
+    XRes *dst = res_of(ARG(1));
+    if (dst && dst->mem) {
+        memset(GPTR(dst->mem), 0, dst->size);
+        dst->dirty = 1;
+        if (dst->parent && dst->face == 0 && dst->level == 0) dst->parent->dirty = 1;
+    }
+    return 0;
+}
+METHOD(dev_SetRenderTarget, 3) {
+    if (ARG(1) && ARG(1) != xdev->rt) {
+        XRes *nr = res_of(ARG(1));
+        XRes *nrp = (nr && nr->parent && nr->parent->gpu_ready) ? nr->parent : NULL;
+        static int dbg_srt = 0;
+        if (dbg_srt < 15) {
+            dbg_srt++;
+            rt_log("DBG SET_RT#%d f=%d old=%08X new=%08X(%ux%u bb=%d tex=%08X)",
+                   dbg_srt, rt_frame, xdev->rt, ARG(1), nr ? nr->w : 0, nr ? nr->h : 0,
+                   ARG(1) == xdev->backbuffer,
+                   nrp ? nrp->gpu_tex.address : 0u);
+        }
+        if (xenos_ready && xdev->rt == xdev->backbuffer && bb_dirty_in_edram && !bb_saved &&
+            bb_backup_ready && xenos_rt_clobbers_bb(nrp)) {
+            if (!target_bound) {
+                cur_rt_w = disp_w;
+                cur_rt_h = disp_h;
+                xsdk_gpu_set_target(disp_w, disp_h);
+            }
+            xsdk_gpu_set_resolve_clears(false, false);
+            xsdk_gpu_resolve_texture(&bb_backup_tex, 0);
+            xsdk_gpu_set_resolve_clears(true, true);
+            bb_saved = 1;
+            bb_dirty_in_edram = 0;
+            target_bound = 0;
+            xcache_invalidate();
+            static int dbg_bbs = 0;
+            if (dbg_bbs < 10) {
+                dbg_bbs++;
+                rt_log("DBG BB_SAVE#%d f=%d -> tex=%08X", dbg_bbs, rt_frame, nrp->gpu_tex.address);
+            }
+        }
+        xenos_flush_offscreen_rt();
+        res_addref(ARG(1));
+        if (xdev->rt) res_release(xdev->rt);
+        xdev->rt = ARG(1);
+        target_bound = 0;
+        xcache_invalidate();
+    }
+    if (ARG(2)) res_addref(ARG(2));
+    if (xdev->ds) res_release(xdev->ds);
+    xdev->ds = ARG(2);
+    XRes *r = res_of(xdev->rt);
+    if (r) { xdev->vp_x = 0.0f; xdev->vp_y = 0.0f; xdev->vp_w = (float)r->w; xdev->vp_h = (float)r->h; }
+    return 0;
+}
+METHOD(dev_GetRenderTarget, 2) { res_addref(xdev->rt); MEM32_W(ARG(1), xdev->rt); return 0; }
+METHOD(dev_GetDepthStencilSurface, 2) {
+    if (xdev->ds) res_addref(xdev->ds);
+    MEM32_W(ARG(1), xdev->ds);
+    return xdev->ds ? 0 : D3DERR_NOTFOUND;
+}
+METHOD(dev_BeginScene, 1) { return 0; }
+METHOD(dev_EndScene, 1) { return 0; }
+
+METHOD(dev_Clear, 7) {
+    uint32_t count = ARG(1), prects = ARG(2), flags = ARG(3), color = ARG(4);
+    float z = ARGF(5);
+    if (rt_frame == dbg_draw_extra_frame) {
+        int32_t r0 = (count && prects) ? (int32_t)MEM32(prects + 0) : 0;
+        int32_t r1 = (count && prects) ? (int32_t)MEM32(prects + 4) : 0;
+        int32_t r2 = (count && prects) ? (int32_t)MEM32(prects + 8) : (int32_t)cur_rt_w;
+        int32_t r3 = (count && prects) ? (int32_t)MEM32(prects + 12) : (int32_t)cur_rt_h;
+        rt_log("DBG CLEAR f=%d rt_bb=%d flags=%X color=%08X z=%.3f cnt=%u r0=(%d,%d,%d,%d)",
+               rt_frame, xdev->rt == xdev->backbuffer, flags, color, z, count, r0, r1, r2, r3);
+    }
+    if ((flags & 1) && xdev->rt == xdev->backbuffer) last_clear_argb = color;
+    if (!xenos_ready) return 0;
+    if (!xdev->ds) flags &= ~6u;
+    if (!(flags & 3u)) return 0;
+    if ((flags & 1u) && !(count && prects) && xdev->rt == xdev->backbuffer)
+        bb_saved = 0;
+    xenos_ensure_target();
+    if (cur_rt_no_depth) flags &= ~6u;
+    if (!(flags & 3u)) return 0;
+    if (count && prects) {
+        for (uint32_t i = 0; i < count; i++) {
+            int32_t x1 = (int32_t)MEM32(prects + 16 * i + 0);
+            int32_t y1 = (int32_t)MEM32(prects + 16 * i + 4);
+            int32_t x2 = (int32_t)MEM32(prects + 16 * i + 8);
+            int32_t y2 = (int32_t)MEM32(prects + 16 * i + 12);
+            if (x1 < 0) x1 = 0;
+            if (y1 < 0) y1 = 0;
+            if (x2 > (int32_t)cur_rt_w) x2 = (int32_t)cur_rt_w;
+            if (y2 > (int32_t)cur_rt_h) y2 = (int32_t)cur_rt_h;
+            if (x2 > x1 && y2 > y1)
+                xenos_draw_clear_quad((uint32_t)x1, (uint32_t)y1, (uint32_t)(x2 - x1), (uint32_t)(y2 - y1), flags, color, z);
+        }
+    } else {
+        xenos_draw_clear_quad(0, 0, cur_rt_w, cur_rt_h, flags, color, z);
+    }
+    return 0;
+}
+
+static float *transform_slot(uint32_t t) {
+    if (t == 2) return xdev->view;
+    if (t == 3) return xdev->proj;
+    if (t >= 16 && t < 24) return xdev->texm[t - 16];
+    if (t >= 256 && t < 260) return xdev->world[t - 256];
+    return NULL;
+}
+static void read_guest_floats(float *dst, uint32_t va, int n) {
+    const uint8_t *src = (const uint8_t *)GPTR(va);
+    for (int i = 0; i < n; i++) dst[i] = rd_f32le(src + i * 4);
+}
+static void write_guest_floats(uint32_t va, const float *src, int n) {
+    for (int i = 0; i < n; i++) MEMF_W(va + (uint32_t)(i * 4), src[i]);
+}
+
+METHOD(dev_SetTransform, 3) {
+    float *m = transform_slot(ARG(1));
+    if (m && ARG(2)) read_guest_floats(m, ARG(2), 16);
+    return 0;
+}
+METHOD(dev_GetTransform, 3) {
+    float *m = transform_slot(ARG(1));
+    if (ARG(2)) write_guest_floats(ARG(2), m ? m : identity16, 16);
+    return 0;
+}
+METHOD(dev_MultiplyTransform, 3) {
+    float *m = transform_slot(ARG(1));
+    if (!m || !ARG(2)) return 0;
+    float b[16], r[16];
+    read_guest_floats(b, ARG(2), 16);
+    mat_mul(r, b, m);
+    memcpy(m, r, 64);
+    return 0;
+}
+METHOD(dev_SetViewport, 2) {
+    uint32_t v = ARG(1);
+    xdev->vp_x = (float)MEM32(v + 0); xdev->vp_y = (float)MEM32(v + 4);
+    xdev->vp_w = (float)MEM32(v + 8); xdev->vp_h = (float)MEM32(v + 12);
+    xdev->vp_minz = MEMF(v + 16); xdev->vp_maxz = MEMF(v + 20);
+    return 0;
+}
+METHOD(dev_GetViewport, 2) {
+    uint32_t v = ARG(1);
+    MEM32_W(v + 0, (uint32_t)xdev->vp_x); MEM32_W(v + 4, (uint32_t)xdev->vp_y);
+    MEM32_W(v + 8, (uint32_t)xdev->vp_w); MEM32_W(v + 12, (uint32_t)xdev->vp_h);
+    MEMF_W(v + 16, xdev->vp_minz); MEMF_W(v + 20, xdev->vp_maxz);
+    return 0;
+}
+METHOD(dev_SetMaterial, 2) { if (ARG(1)) read_guest_floats(xdev->material, ARG(1), 17); return 0; }
+METHOD(dev_GetMaterial, 2) { if (ARG(1)) write_guest_floats(ARG(1), xdev->material, 17); return 0; }
+METHOD(dev_SetLight, 3) {
+    if (ARG(1) < 8 && ARG(2)) {
+        for (int i = 0; i < 26; i++) xdev->light_raw[ARG(1)][i] = MEM32(ARG(2) + (uint32_t)(i * 4));
+    }
+    return 0;
+}
+METHOD(dev_LightEnable, 3) { if (ARG(1) < 8) xdev->light_on[ARG(1)] = ARG(2) != 0; return 0; }
+METHOD(dev_GetLightEnable, 3) { MEM32_W(ARG(2), (ARG(1) < 8 && xdev->light_on[ARG(1)]) ? 1 : 0); return 0; }
+METHOD(dev_SetClipPlane, 3) { return 0; }
+
+METHOD(dev_SetRenderState, 3) {
+    if (ARG(1) < RS_COUNT) { xdev->rs[ARG(1)] = ARG(2); SB_MARK(rs[ARG(1)]); }
+    return 0;
+}
+METHOD(dev_GetRenderState, 3) {
+    MEM32_W(ARG(2), ARG(1) < RS_COUNT ? xdev->rs[ARG(1)] : 0);
+    return 0;
+}
+METHOD(dev_BeginStateBlock, 1) {
+    if (sb_recording) return D3DERR_INVALIDCALL;
+    sb_scratch = *xdev;
+    sb_real = xdev;
+    xdev = &sb_scratch;
+    memset(&sb_rec_mask, 0, sizeof sb_rec_mask);
+    sb_recording = 1;
+    return 0;
+}
+METHOD(dev_EndStateBlock, 2) {
+    if (!sb_recording) return D3DERR_INVALIDCALL;
+    sb_recording = 0;
+    uint32_t id = sb_new(&sb_rec_mask);
+    xdev = sb_real;
+    MEM32_W(ARG(1), id);
+    return 0;
+}
+METHOD(dev_CreateStateBlock, 3) { MEM32_W(ARG(2), sb_new(NULL)); return 0; }
+METHOD(dev_ApplyStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) sb_xfer(sb_blocks[id], 1);
+    return 0;
+}
+METHOD(dev_CaptureStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) sb_xfer(sb_blocks[id], 0);
+    return 0;
+}
+METHOD(dev_DeleteStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) { free(sb_blocks[id]); sb_blocks[id] = NULL; }
+    return 0;
+}
+METHOD(dev_SetClipStatus, 2) { return 0; }
+METHOD(dev_GetClipStatus, 2) { if (ARG(1)) memset(GPTR(ARG(1)), 0, 8); return 0; }
+METHOD(dev_GetTexture, 3) {
+    uint32_t t = ARG(1) < MAX_STAGES ? xdev->tex[ARG(1)] : 0;
+    if (t) res_addref(t);
+    MEM32_W(ARG(2), t);
+    return 0;
+}
+METHOD(dev_SetTexture, 3) {
+    if (ARG(1) < MAX_STAGES) {
+        SB_MARK(tex[ARG(1)]);
+        if (!sb_recording) {
+            if (ARG(2)) res_addref(ARG(2));
+            res_release(xdev->tex[ARG(1)]);
+        }
+        xdev->tex[ARG(1)] = ARG(2);
+    }
+    return 0;
+}
+METHOD(dev_GetTextureStageState, 4) {
+    MEM32_W(ARG(3), (ARG(1) < MAX_STAGES && ARG(2) < TSS_COUNT) ? xdev->tss[ARG(1)][ARG(2)] : 0);
+    return 0;
+}
+METHOD(dev_SetTextureStageState, 4) {
+    if (ARG(1) < MAX_STAGES && ARG(2) < TSS_COUNT) {
+        xdev->tss[ARG(1)][ARG(2)] = ARG(3);
+        SB_MARK(tss[ARG(1)][ARG(2)]);
+    }
+    return 0;
+}
+METHOD(dev_ValidateDevice, 2) { MEM32_W(ARG(1), 1); return 0; }
+METHOD(dev_SetPaletteEntries, 3) {
+    uint32_t p = ARG(1) & 0xFFu;
+    if (ARG(2)) {
+        for (int i = 0; i < 256; i++) xdev->palette[p][i] = MEM32(ARG(2) + (uint32_t)(4 * i));
+        xdev->pal_gen++;
+    }
+    return 0;
+}
+METHOD(dev_GetPaletteEntries, 3) {
+    uint32_t p = ARG(1) & 0xFFu;
+    if (ARG(2)) {
+        for (int i = 0; i < 256; i++) MEM32_W(ARG(2) + (uint32_t)(4 * i), xdev->palette[p][i]);
+    }
+    return 0;
+}
+METHOD(dev_SetCurrentTexturePalette, 2) { xdev->cur_palette = ARG(1) & 255u; xdev->pal_gen++; return 0; }
+METHOD(dev_GetCurrentTexturePalette, 2) { MEM32_W(ARG(1), xdev->cur_palette); return 0; }
+
+METHOD(dev_DrawPrimitive, 4) {
+    XRes *vb = res_of(xdev->stream[0]);
+    if (!vb || !xdev->stride[0]) return 0;
+    xenos_draw_common(ARG(1), prim_verts(ARG(1), ARG(3)), vb->mem + ARG(2) * xdev->stride[0],
+                      xdev->stride[0], 0, 0, ARG(3), ARG(2), 0);
+    return 0;
+}
+METHOD(dev_DrawIndexedPrimitive, 6) {
+    XRes *vb = res_of(xdev->stream[0]), *ib = res_of(xdev->ib);
+    if (!vb || !ib || !xdev->stride[0]) return 0;
+    int idx32 = (ib->fmt == FMT_INDEX32);
+    uint32_t min_v = ARG(2), num_v = ARG(3);
+    uint32_t max_v = vb->size / xdev->stride[0];
+    uint32_t start_v = xdev->base_vertex + min_v;
+    if (start_v >= max_v) return 0;
+    if (num_v > max_v - start_v) num_v = max_v - start_v;
+    xenos_draw_common(ARG(1), num_v, vb->mem + start_v * xdev->stride[0], xdev->stride[0],
+                      ib->mem + ARG(4) * (idx32 ? 4u : 2u), idx32, ARG(5), xdev->base_vertex, min_v);
+    return 0;
+}
+METHOD(dev_DrawPrimitiveUP, 5) {
+    xenos_draw_common(ARG(1), prim_verts(ARG(1), ARG(2)), ARG(3), ARG(4), 0, 0, ARG(2), 0, 0);
+    if (xdev->stream[0]) { res_release(xdev->stream[0]); xdev->stream[0] = 0; xdev->stride[0] = 0; }
+    return 0;
+}
+METHOD(dev_DrawIndexedPrimitiveUP, 9) {
+    int idx32 = (ARG(6) == FMT_INDEX32);
+    uint32_t min_v = ARG(2), num_v = ARG(3);
+    xenos_draw_common(ARG(1), num_v, ARG(7) + min_v * ARG(8), ARG(8), ARG(5), idx32, ARG(4), 0, min_v);
+    if (xdev->stream[0]) { res_release(xdev->stream[0]); xdev->stream[0] = 0; xdev->stride[0] = 0; }
+    if (xdev->ib) { res_release(xdev->ib); xdev->ib = 0; }
+    return 0;
+}
+
+METHOD(dev_CreateVertexShader, 5) {
+    uint32_t decl = ARG(1), func = ARG(2);
+    static const int8_t n_params[90] = {
+        [0] = 0, [1] = 2, [2] = 3, [3] = 3, [4] = 4, [5] = 3, [6] = 2, [7] = 2, [8] = 3, [9] = 3, [10] = 3, [11] = 3,
+        [12] = 3, [13] = 3, [14] = 2, [15] = 2, [16] = 2, [17] = 3, [18] = 4, [19] = 2, [20] = 3, [21] = 3, [22] = 3,
+        [23] = 3, [24] = 3, [64] = 1, [65] = 1, [66] = 1, [67] = 2, [68] = 2, [69] = 2, [70] = 2, [71] = 2, [72] = 2,
+        [73] = 2, [74] = 2, [75] = 2, [76] = 3, [77] = 2, [78] = 2, [79] = 2, [80] = 4, [81] = 5, [82] = 2, [83] = 2,
+        [84] = 2, [85] = 2, [86] = 2, [87] = 1, [88] = 4, [89] = 3,
+    };
+    for (int i = 0; i < 1024; i++) {
+        if (!vs_table[i].used) {
+            XVS *v = &vs_table[i];
+            memset(v, 0, sizeof *v);
+            v->used = 1;
+            v->has_func = (func != 0);
+            v->max_r = -1;
+            v->max_c = -1;
+            v->diff_off = -1;
+            v->tex_off = -1;
+            for (int r = 0; r < 16; r++) v->in[r].stream = -1;
+            static const int tsize[8] = {4, 8, 12, 16, 4, 4, 4, 8};
+            int stream = 0, off = 0;
+            for (uint32_t p = decl; p; p += 4) {
+                uint32_t t = MEM32(p), kind = t >> 29;
+                if (t == 0xFFFFFFFFu) break;
+                if (kind == 1) { stream = (int)(t & 0xFu); off = 0; }
+                else if (kind == 2) {
+                    if (t & (1u << 28)) off += 4 * (int)((t >> 16) & 0xF);
+                    else {
+                        uint32_t type = (t >> 16) & 0xF, reg = t & 0x1F;
+                        if (reg < 16) v->in[reg] = (XVsIn){stream, off, (int)type};
+                        if (reg == 0) { v->pos_off = off; v->pos_type = (int)type; }
+                        else if (reg == 5 || (type == 4 && v->diff_off < 0)) { v->diff_off = off; }
+                        else if ((reg == 7 || type == 1) && v->tex_off < 0) { v->tex_off = off; }
+                        off += tsize[type & 7];
+                    }
+                } else if (kind == 4) {
+                    uint32_t n = (t >> 25) & 0xF, addr = t & 0x7Fu;
+                    for (uint32_t j = 0; j < n * 4 && addr + j / 4 < 96; j++) {
+                        int ci = (int)(addr + j / 4);
+                        v->consts[ci][j % 4] = MEMF(p + 4 + 4 * j);
+                        v->const_set[ci] = 1;
+                        if (ci > v->max_c) v->max_c = ci;
+                    }
+                    v->has_consts = 1;
+                    p += 16 * n;
+                }
+            }
+            if (func) {
+                uint8_t used_in[16] = {0};
+                int cap = 0;
+                for (uint32_t p = func + 4; ; ) {
+                    uint32_t t = MEM32(p), op = t & 0xFFFFu;
+                    if (t == 0x0000FFFFu) break;
+                    if (op == 0xFFFEu) { p += 4 + 4 * ((t >> 16) & 0x7FFFu); continue; }
+                    if (op >= 90 || (op && !n_params[op])) break;
+                    int np = n_params[op];
+                    if (op && np >= 1 && np <= 4) {
+                        uint32_t dtok = MEM32(p + 4);
+                        uint8_t dtype = (uint8_t)((dtok >> 28) & 7);
+                        uint16_t didx = (uint16_t)(dtok & 0x7FFu);
+                        int dslot = -1;
+                        if (dtype == 0 && didx < 12) dslot = (int)didx;
+                        else if (dtype == 4 && didx == 0) dslot = 12;
+                        else if (dtype == 5 && didx == 0) dslot = 13;
+                        else if (dtype == 6 && didx == 0) dslot = 14;
+                        else if (dtype == 3) dslot = 15;
+                        if (dslot >= 0) {
+                            if (v->n_insts == cap) {
+                                cap = cap ? cap * 2 : 32;
+                                v->insts = realloc(v->insts, (size_t)cap * sizeof *v->insts);
+                            }
+                            XVsInst ins;
+                            memset(&ins, 0, sizeof ins);
+                            ins.op = (uint8_t)op;
+                            ins.n_src = (uint8_t)(np - 1);
+                            ins.dst_slot = (uint8_t)dslot;
+                            ins.dst_mask = (uint8_t)((dtok >> 16) & 0xFu);
+                            if (!ins.dst_mask) ins.dst_mask = 0xFu;
+                            if (dslot < 12 && dslot > v->max_r) v->max_r = dslot;
+                            for (int k = 0; k < ins.n_src; k++) {
+                                uint32_t stok = MEM32(p + 8 + 4 * (uint32_t)k);
+                                uint8_t stype = (uint8_t)((stok >> 28) & 7);
+                                uint16_t sidx = (uint16_t)(stok & 0x7FFu);
+                                uint8_t sswz = (uint8_t)((stok >> 16) & 0xFFu);
+                                uint8_t sneg = (((stok >> 24) & 0xFu) == 1u) ? 1 : 0;
+                                uint8_t srel = ((stok >> 13) & 1u) ? 1 : 0;
+                                if (stype == 0 && sidx >= 12) sidx = 0;
+                                if (stype == 1 && sidx >= 16) sidx = 0;
+                                ins.src_type[k] = stype;
+                                ins.src_idx[k] = sidx;
+                                ins.src_swz[k] = sswz;
+                                ins.src_rel[k] = srel;
+                                if (sswz == 0xE4u) ins.src_mode[k] = sneg ? 1 : 0;
+                                else if (sswz == 0x00u || sswz == 0x55u || sswz == 0xAAu || sswz == 0xFFu) ins.src_mode[k] = sneg ? 3 : 2;
+                                else ins.src_mode[k] = sneg ? 5 : 4;
+                                if (stype == 1 && sidx < 16) used_in[sidx] = 1;
+                                if (stype == 0 && sidx < 12) {
+                                    int hi = (int)sidx + ((op >= 20 && op <= 24 && k == 1) ? 3 : 0);
+                                    if (hi > 11) hi = 11;
+                                    if (hi > v->max_r) v->max_r = hi;
+                                }
+                                if (stype == 2) {
+                                    if (srel) v->max_c = 95;
+                                    else {
+                                        int hi = (int)sidx + ((op >= 20 && op <= 24 && k == 1) ? 3 : 0);
+                                        if (hi > 95) hi = 95;
+                                        if (hi > v->max_c) v->max_c = hi;
+                                    }
+                                }
+                            }
+                            v->insts[v->n_insts++] = ins;
+                        }
+                    }
+                    p += 4 + 4 * (uint32_t)np;
+                }
+                for (int r = 0; r < 16; r++)
+                    if (used_in[r]) v->active_regs[v->n_active_in++] = (uint8_t)r;
+            }
+            MEM32_W(ARG(3), VS_BASE + (uint32_t)i);
+            return 0;
+        }
+    }
+    MEM32_W(ARG(3), VS_BASE);
+    return 0;
+}
+METHOD(dev_SetVertexShader, 2) { xdev->vs = ARG(1); SB_MARK(vs); return 0; }
+METHOD(dev_GetVertexShader, 2) { MEM32_W(ARG(1), xdev->vs); return 0; }
+METHOD(dev_DeleteVertexShader, 2) {
+    XVS *v = vs_of(ARG(1));
+    if (v) { free(v->insts); v->insts = NULL; v->n_insts = 0; v->used = 0; }
+    return 0;
+}
+METHOD(dev_SetVertexShaderConstant, 4) {
+    uint32_t r = ARG(1), n = ARG(3);
+    if (r < 96 && ARG(2)) {
+        uint32_t cnt = (r + n > 96) ? (96 - r) : n;
+        read_guest_floats(&xdev->vsc[r][0], ARG(2), (int)(cnt * 4));
+    }
+    return 0;
+}
+METHOD(dev_GetVertexShaderConstant, 4) {
+    uint32_t r = ARG(1), n = ARG(3);
+    if (r < 96 && ARG(2)) {
+        uint32_t cnt = (r + n > 96) ? (96 - r) : n;
+        write_guest_floats(ARG(2), &xdev->vsc[r][0], (int)(cnt * 4));
+    }
+    return 0;
+}
+METHOD(dev_SetStreamSource, 4) {
+    uint32_t s = ARG(1);
+    if (s >= 16) return D3DERR_INVALIDCALL;
+    if (!sb_recording) {
+        if (ARG(2)) res_addref(ARG(2));
+        if (xdev->stream[s]) res_release(xdev->stream[s]);
+        xdev->stream[s] = ARG(2);
+        xdev->stride[s] = ARG(3);
+    }
+    return 0;
+}
+METHOD(dev_GetStreamSource, 4) {
+    uint32_t s = ARG(1) & 15;
+    if (xdev->stream[s]) res_addref(xdev->stream[s]);
+    MEM32_W(ARG(2), xdev->stream[s]);
+    MEM32_W(ARG(3), xdev->stride[s]);
+    return 0;
+}
+METHOD(dev_SetIndices, 3) {
+    if (!sb_recording) {
+        if (ARG(1)) res_addref(ARG(1));
+        if (xdev->ib) res_release(xdev->ib);
+        xdev->ib = ARG(1);
+        xdev->base_vertex = ARG(2);
+    }
+    return 0;
+}
+METHOD(dev_GetIndices, 3) {
+    if (xdev->ib) res_addref(xdev->ib);
+    MEM32_W(ARG(1), xdev->ib);
+    MEM32_W(ARG(2), xdev->base_vertex);
+    return 0;
+}
+METHOD(dev_CreatePixelShader, 3) {
+    static const int8_t n_params[90] = {
+        [0] = 0, [1] = 2, [2] = 3, [3] = 3, [4] = 4, [5] = 3, [6] = 2, [7] = 2, [8] = 3, [9] = 3, [10] = 3, [11] = 3,
+        [12] = 3, [13] = 3, [14] = 2, [15] = 2, [16] = 2, [17] = 3, [18] = 4, [19] = 2, [20] = 3, [21] = 3, [22] = 3,
+        [23] = 3, [24] = 3, [64] = 1, [65] = 1, [66] = 1, [67] = 2, [68] = 2, [69] = 2, [70] = 2, [71] = 2, [72] = 2,
+        [73] = 2, [74] = 2, [75] = 2, [76] = 3, [77] = 2, [78] = 2, [79] = 2, [80] = 4, [81] = 5, [82] = 2, [83] = 2,
+        [84] = 2, [85] = 2, [86] = 2, [87] = 1, [88] = 4, [89] = 3,
+    };
+    uint32_t id = ps_seq++;
+    uint8_t kind = PS_DEFAULT;
+    int def_c0 = 0;
+    uint32_t func = ARG(1);
+    if (func) {
+        for (uint32_t p = func + 4; ; ) {
+            uint32_t t = MEM32(p), op = t & 0xFFFFu;
+            if (t == 0x0000FFFFu) break;
+            if (op == 0xFFFEu) { p += 4 + 4 * ((t >> 16) & 0x7FFFu); continue; }
+            if (op == 0xFFFDu) { p += 4; continue; }
+            if (op >= 90 || (op && !n_params[op])) break;
+            int np = n_params[op];
+            if (np >= 1) {
+                uint32_t dtok = MEM32(p + 4);
+                uint32_t dtype = (dtok >> 28) & 7u;
+                uint32_t didx = dtok & 0x7FFu;
+                uint32_t dmask = (dtok >> 16) & 0xFu;
+                if (op == 81 && dtype == 2u && didx == 0u) {
+                    def_c0 = 1;
+                } else if (dtype == 0u && didx == 0u && (dmask & 8u)) {
+                    kind = PS_DEFAULT;
+                    if (!def_c0 && dmask == 8u && ((op == 1 && np == 2) || (op == 5 && np == 3))) {
+                        uint32_t s0 = MEM32(p + 8);
+                        uint32_t t0 = (s0 >> 28) & 7u, i0 = s0 & 0x7FFu;
+                        if (op == 1 && t0 == 2u && i0 == 0u) {
+                            kind = PS_CONST_ALPHA;
+                        } else if (op == 5) {
+                            uint32_t s1 = MEM32(p + 12);
+                            uint32_t t1 = (s1 >> 28) & 7u, i1 = s1 & 0x7FFu;
+                            if ((t0 == 3u && i0 == 0u && t1 == 2u && i1 == 0u) ||
+                                (t0 == 2u && i0 == 0u && t1 == 3u && i1 == 0u))
+                                kind = PS_MUL_CONST_ALPHA;
+                        }
+                    }
+                }
+            }
+            p += 4 + 4 * (uint32_t)np;
+        }
+    }
+    if (id < 256) ps_kind[id] = kind;
+    MEM32_W(ARG(2), id);
+    return 0;
+}
+METHOD(dev_SetPixelShader, 2) { xdev->ps = ARG(1); SB_MARK(ps); return 0; }
+METHOD(dev_GetPixelShader, 2) { MEM32_W(ARG(1), xdev->ps); return 0; }
+METHOD(dev_DeletePixelShader, 2) {
+    uint32_t id = ARG(1);
+    if (id < 256) ps_kind[id] = PS_DEFAULT;
+    return 0;
+}
+METHOD(dev_SetPixelShaderConstant, 4) {
+    uint32_t r = ARG(1), n = ARG(3);
+    if (r < 8 && ARG(2)) {
+        uint32_t cnt = (r + n > 8) ? (8 - r) : n;
+        read_guest_floats(&xdev->psc[r][0], ARG(2), (int)(cnt * 4));
+    }
+    return 0;
+}
+METHOD(dev_GetPixelShaderConstant, 4) {
+    uint32_t r = ARG(1), n = ARG(3);
+    if (r < 8 && ARG(2)) {
+        uint32_t cnt = (r + n > 8) ? (8 - r) : n;
+        write_guest_floats(ARG(2), &xdev->psc[r][0], (int)(cnt * 4));
+    }
+    return 0;
+}
+
+static const ComEntry dev_vt[] = {
+    {"IDirect3DDevice8::QueryInterface", dev_QueryInterface}, {"IDirect3DDevice8::AddRef", dev_AddRef},
+    {"IDirect3DDevice8::Release", dev_Release}, {"IDirect3DDevice8::TestCooperativeLevel", dev_TestCooperativeLevel},
+    {"IDirect3DDevice8::GetAvailableTextureMem", dev_GetAvailableTextureMem},
+    {"IDirect3DDevice8::ResourceManagerDiscardBytes", dev_ResourceManagerDiscardBytes},
+    {"IDirect3DDevice8::GetDirect3D", dev_GetDirect3D}, {"IDirect3DDevice8::GetDeviceCaps", dev_GetDeviceCaps},
+    {"IDirect3DDevice8::GetDisplayMode", dev_GetDisplayMode},
+    {"IDirect3DDevice8::GetCreationParameters", dev_GetCreationParameters},
+    {"IDirect3DDevice8::SetCursorProperties", dev_SetCursorProperties},
+    {"IDirect3DDevice8::SetCursorPosition", dev_SetCursorPosition}, {"IDirect3DDevice8::ShowCursor", dev_ShowCursor},
+    {"IDirect3DDevice8::CreateAdditionalSwapChain", NULL}, {"IDirect3DDevice8::Reset", dev_Reset},
+    {"IDirect3DDevice8::Present", dev_Present}, {"IDirect3DDevice8::GetBackBuffer", dev_GetBackBuffer},
+    {"IDirect3DDevice8::GetRasterStatus", dev_GetRasterStatus}, {"IDirect3DDevice8::SetGammaRamp", dev_SetGammaRamp},
+    {"IDirect3DDevice8::GetGammaRamp", dev_GetGammaRamp}, {"IDirect3DDevice8::CreateTexture", dev_CreateTexture},
+    {"IDirect3DDevice8::CreateVolumeTexture", NULL}, {"IDirect3DDevice8::CreateCubeTexture", dev_CreateCubeTexture},
+    {"IDirect3DDevice8::CreateVertexBuffer", dev_CreateVertexBuffer},
+    {"IDirect3DDevice8::CreateIndexBuffer", dev_CreateIndexBuffer},
+    {"IDirect3DDevice8::CreateRenderTarget", dev_CreateRenderTarget},
+    {"IDirect3DDevice8::CreateDepthStencilSurface", dev_CreateDepthStencilSurface},
+    {"IDirect3DDevice8::CreateImageSurface", dev_CreateImageSurface}, {"IDirect3DDevice8::CopyRects", dev_CopyRects},
+    {"IDirect3DDevice8::UpdateTexture", dev_UpdateTexture}, {"IDirect3DDevice8::GetFrontBuffer", dev_GetFrontBuffer},
+    {"IDirect3DDevice8::SetRenderTarget", dev_SetRenderTarget}, {"IDirect3DDevice8::GetRenderTarget", dev_GetRenderTarget},
+    {"IDirect3DDevice8::GetDepthStencilSurface", dev_GetDepthStencilSurface},
+    {"IDirect3DDevice8::BeginScene", dev_BeginScene}, {"IDirect3DDevice8::EndScene", dev_EndScene},
+    {"IDirect3DDevice8::Clear", dev_Clear}, {"IDirect3DDevice8::SetTransform", dev_SetTransform},
+    {"IDirect3DDevice8::GetTransform", dev_GetTransform}, {"IDirect3DDevice8::MultiplyTransform", dev_MultiplyTransform},
+    {"IDirect3DDevice8::SetViewport", dev_SetViewport}, {"IDirect3DDevice8::GetViewport", dev_GetViewport},
+    {"IDirect3DDevice8::SetMaterial", dev_SetMaterial}, {"IDirect3DDevice8::GetMaterial", dev_GetMaterial},
+    {"IDirect3DDevice8::SetLight", dev_SetLight}, {"IDirect3DDevice8::GetLight", NULL},
+    {"IDirect3DDevice8::LightEnable", dev_LightEnable}, {"IDirect3DDevice8::GetLightEnable", dev_GetLightEnable},
+    {"IDirect3DDevice8::SetClipPlane", dev_SetClipPlane}, {"IDirect3DDevice8::GetClipPlane", NULL},
+    {"IDirect3DDevice8::SetRenderState", dev_SetRenderState}, {"IDirect3DDevice8::GetRenderState", dev_GetRenderState},
+    {"IDirect3DDevice8::BeginStateBlock", dev_BeginStateBlock}, {"IDirect3DDevice8::EndStateBlock", dev_EndStateBlock},
+    {"IDirect3DDevice8::ApplyStateBlock", dev_ApplyStateBlock},
+    {"IDirect3DDevice8::CaptureStateBlock", dev_CaptureStateBlock},
+    {"IDirect3DDevice8::DeleteStateBlock", dev_DeleteStateBlock},
+    {"IDirect3DDevice8::CreateStateBlock", dev_CreateStateBlock},
+    {"IDirect3DDevice8::SetClipStatus", dev_SetClipStatus}, {"IDirect3DDevice8::GetClipStatus", dev_GetClipStatus},
+    {"IDirect3DDevice8::GetTexture", dev_GetTexture}, {"IDirect3DDevice8::SetTexture", dev_SetTexture},
+    {"IDirect3DDevice8::GetTextureStageState", dev_GetTextureStageState},
+    {"IDirect3DDevice8::SetTextureStageState", dev_SetTextureStageState},
+    {"IDirect3DDevice8::ValidateDevice", dev_ValidateDevice}, {"IDirect3DDevice8::GetInfo", NULL},
+    {"IDirect3DDevice8::SetPaletteEntries", dev_SetPaletteEntries},
+    {"IDirect3DDevice8::GetPaletteEntries", dev_GetPaletteEntries},
+    {"IDirect3DDevice8::SetCurrentTexturePalette", dev_SetCurrentTexturePalette},
+    {"IDirect3DDevice8::GetCurrentTexturePalette", dev_GetCurrentTexturePalette},
+    {"IDirect3DDevice8::DrawPrimitive", dev_DrawPrimitive},
+    {"IDirect3DDevice8::DrawIndexedPrimitive", dev_DrawIndexedPrimitive},
+    {"IDirect3DDevice8::DrawPrimitiveUP", dev_DrawPrimitiveUP},
+    {"IDirect3DDevice8::DrawIndexedPrimitiveUP", dev_DrawIndexedPrimitiveUP},
+    {"IDirect3DDevice8::ProcessVertices", NULL}, {"IDirect3DDevice8::CreateVertexShader", dev_CreateVertexShader},
+    {"IDirect3DDevice8::SetVertexShader", dev_SetVertexShader}, {"IDirect3DDevice8::GetVertexShader", dev_GetVertexShader},
+    {"IDirect3DDevice8::DeleteVertexShader", dev_DeleteVertexShader},
+    {"IDirect3DDevice8::SetVertexShaderConstant", dev_SetVertexShaderConstant},
+    {"IDirect3DDevice8::GetVertexShaderConstant", dev_GetVertexShaderConstant},
+    {"IDirect3DDevice8::GetVertexShaderDeclaration", NULL}, {"IDirect3DDevice8::GetVertexShaderFunction", NULL},
+    {"IDirect3DDevice8::SetStreamSource", dev_SetStreamSource}, {"IDirect3DDevice8::GetStreamSource", dev_GetStreamSource},
+    {"IDirect3DDevice8::SetIndices", dev_SetIndices}, {"IDirect3DDevice8::GetIndices", dev_GetIndices},
+    {"IDirect3DDevice8::CreatePixelShader", dev_CreatePixelShader},
+    {"IDirect3DDevice8::SetPixelShader", dev_SetPixelShader}, {"IDirect3DDevice8::GetPixelShader", dev_GetPixelShader},
+    {"IDirect3DDevice8::DeletePixelShader", dev_DeletePixelShader},
+    {"IDirect3DDevice8::SetPixelShaderConstant", dev_SetPixelShaderConstant},
+    {"IDirect3DDevice8::GetPixelShaderConstant", dev_GetPixelShaderConstant},
+    {"IDirect3DDevice8::GetPixelShaderFunction", NULL}, {"IDirect3DDevice8::DrawRectPatch", NULL},
+    {"IDirect3DDevice8::DrawTriPatch", NULL}, {"IDirect3DDevice8::DeletePatch", NULL},
+};
+
+/* ---- IDirect3D8 ---- */
+static uint32_t modes[][2] = {
+    {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 960},
+    {1280, 1024}, {1600, 900}, {1920, 1080}, {960, 720}, {1440, 1080}, {0, 0}
+};
+#define N_MODES (sizeof modes / sizeof *modes)
+
+static void put_mode(uint32_t m, uint32_t i, uint32_t fmt) {
+    modes[N_MODES - 1][0] = rt_res_w ? rt_res_w : disp_w;
+    modes[N_MODES - 1][1] = rt_res_h ? rt_res_h : disp_h;
+    if (!m) return;
+    MEM32_W(m + 0, modes[i][0]);
+    MEM32_W(m + 4, modes[i][1]);
+    MEM32_W(m + 8, 60);
+    MEM32_W(m + 12, fmt);
+}
+
+METHOD(d3d_AddRef, 1) { return 1; }
+METHOD(d3d_Release, 1) { return 0; }
+METHOD(d3d_GetAdapterCount, 1) { return 1; }
+METHOD(d3d_GetAdapterIdentifier, 4) {
+    uint32_t id = ARG(3);
+    if (!id) return 0;
+    memset(GPTR(id), 0, 1068);
+    strcpy(GPTR(id), "sh4-x360");
+    strcpy(GPTR(id + 512), "Xbox 360 Xenos (xsdk)");
+    MEM32_W(id + 1024, 0x00010001u);
+    MEM32_W(id + 1028, 0x0006000Eu);
+    MEM32_W(id + 1032, 0x1002);
+    MEM32_W(id + 1036, 0x5653);
+    return 0;
+}
+METHOD(d3d_GetAdapterModeCount, 2) { return (uint32_t)(N_MODES * 2); }
+METHOD(d3d_EnumAdapterModes, 4) {
+    uint32_t i = ARG(2);
+    if (i >= N_MODES * 2) return D3DERR_INVALIDCALL;
+    put_mode(ARG(3), i % N_MODES, i < N_MODES ? FMT_X8R8G8B8 : FMT_R5G6B5);
+    return 0;
+}
+METHOD(d3d_GetAdapterDisplayMode, 3) { put_mode(ARG(2), 3, FMT_X8R8G8B8); return 0; }
+METHOD(d3d_CheckDeviceType, 6) { return 0; }
+METHOD(d3d_CheckDeviceFormat, 7) {
+    switch (ARG(6)) {
+    case FMT_A8R8G8B8: case FMT_X8R8G8B8: case FMT_R5G6B5: case FMT_X1R5G5B5: case FMT_A1R5G5B5:
+    case FMT_A4R4G4B4: case FMT_A8: case FMT_L8: case FMT_A8L8: case FMT_DXT1: case FMT_DXT2:
+    case FMT_DXT3: case FMT_DXT4: case FMT_DXT5: case FMT_D16: case FMT_D24S8: case FMT_D24X8:
+    case FMT_D32: case FMT_D16_LOCKABLE:
+        return 0;
+    }
+    return D3DERR_NOTAVAILABLE;
+}
+METHOD(d3d_CheckDeviceMultiSampleType, 6) { return ARG(5) ? D3DERR_NOTAVAILABLE : 0; }
+METHOD(d3d_CheckDepthStencilMatch, 6) { return 0; }
+METHOD(d3d_GetDeviceCaps, 4) { fill_caps(ARG(3)); return 0; }
+METHOD(d3d_GetAdapterMonitor, 2) { return 1; }
+
+METHOD(d3d_CreateDevice, 7) {
+    uint32_t pp = ARG(5);
+    rt_log("x360 d3d8 CreateDevice %ux%u fmt=%u windowed=%u depth=%u/%u flags=%08X",
+           pp ? MEM32(pp) : 0, pp ? MEM32(pp + 4) : 0, pp ? MEM32(pp + 8) : 0,
+           pp ? MEM32(pp + 28) : 0, pp ? MEM32(pp + 32) : 0, pp ? MEM32(pp + 36) : 0, ARG(4));
+    if (!xdev) {
+        xenos_init_once();
+        xdev = calloc(1, sizeof *xdev);
+        if (!xdev) rt_fatal("x360 d3d8: OOM XDev");
+        res_init_vtables();
+        uint32_t dvt = com_vtable(dev_vt, (int)(sizeof dev_vt / sizeof *dev_vt));
+        xdev->obj = com_new(dvt, 16);
+    }
+    device_reset(pp);
+    if (!(ARG(4) & 2)) g_fp_control_word &= ~0x300u;
+    MEM32_W(ARG(6), xdev->obj);
+    rt_log("x360 d3d8 device ready: %ux%u (xenos=%d)", xdev->bb_w, xdev->bb_h, xenos_ready);
+    return 0;
+}
+
+static const ComEntry d3d_vt[] = {
+    {"IDirect3D8::QueryInterface", NULL}, {"IDirect3D8::AddRef", d3d_AddRef},
+    {"IDirect3D8::Release", d3d_Release}, {"IDirect3D8::RegisterSoftwareDevice", NULL},
+    {"IDirect3D8::GetAdapterCount", d3d_GetAdapterCount}, {"IDirect3D8::GetAdapterIdentifier", d3d_GetAdapterIdentifier},
+    {"IDirect3D8::GetAdapterModeCount", d3d_GetAdapterModeCount}, {"IDirect3D8::EnumAdapterModes", d3d_EnumAdapterModes},
+    {"IDirect3D8::GetAdapterDisplayMode", d3d_GetAdapterDisplayMode}, {"IDirect3D8::CheckDeviceType", d3d_CheckDeviceType},
+    {"IDirect3D8::CheckDeviceFormat", d3d_CheckDeviceFormat},
+    {"IDirect3D8::CheckDeviceMultiSampleType", d3d_CheckDeviceMultiSampleType},
+    {"IDirect3D8::CheckDepthStencilMatch", d3d_CheckDepthStencilMatch}, {"IDirect3D8::GetDeviceCaps", d3d_GetDeviceCaps},
+    {"IDirect3D8::GetAdapterMonitor", d3d_GetAdapterMonitor}, {"IDirect3D8::CreateDevice", d3d_CreateDevice},
+};
+
+WINAPI(Direct3DCreate8, "Direct3DCreate8", 1) {
+    if (!d3d_obj) {
+        uint32_t vt = com_vtable(d3d_vt, (int)(sizeof d3d_vt / sizeof *d3d_vt));
+        d3d_obj = com_new(vt, 8);
+        rt_log("x360 d3d8: Direct3DCreate8(sdk=%u) initialized", ARG(0));
+    }
+    return d3d_obj;
+}
+#endif

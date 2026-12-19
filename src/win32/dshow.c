@@ -32,7 +32,7 @@ void ds_track_write(const float *lr, int frames);
 void ds_track_clear(void);
 void ds_track_pause(int on);
 
-#ifdef __PS3__
+#ifdef __XBOX360__
 #define DSHOW_OUT_RATE 48000
 #else
 #define DSHOW_OUT_RATE 44100
@@ -63,12 +63,12 @@ static uint32_t iid_mem_va;
 static uint32_t out_ptr_va;
 
 static uint64_t dshow_now_ns(void) {
-#ifdef __PS3__
+#ifdef __XBOX360__
     uint64_t tb;
     __asm__ volatile("mftb %0" : "=r"(tb));
-    /* Cell PPU Time Base 固定频率 79.8 MHz */
-    return (tb * 1000ull) / 79800000ull * 1000000ull +
-           ((tb * 1000ull) % 79800000ull) * 1000000ull / 79800000ull;
+    /* Xenon Time Base 固定频率约 49.875 MHz */
+    return (tb * 1000ull) / 49875000ull * 1000000ull +
+           ((tb * 1000ull) % 49875000ull) * 1000000ull / 49875000ull;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -336,7 +336,7 @@ static void deliver_frame(plm_frame_t *frame) {
     }
 
     MEM32_W(vr + 0x178u, 1);
-#ifdef __PS3__
+#ifdef __XBOX360__
     extern void d3d8_mark_video_textures_dirty(void);
     d3d8_mark_video_textures_dirty();
 #endif

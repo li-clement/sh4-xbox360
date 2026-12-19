@@ -2,11 +2,8 @@
 #include "../runtime/rt.h"
 #include <pthread.h>
 #include <math.h>
-#ifdef __PS3__
-#include <audio/audio.h>
-#include <sys/event_queue.h>
-#include <sys/mutex.h>
-#include <sys/thread.h>
+#ifdef __XBOX360__
+#include <xsdk/audio.h>
 #define OUT_RATE 48000
 #else
 #include <SDL2/SDL.h>
@@ -27,23 +24,10 @@ typedef struct {
 } Buf;
 
 static Buf *bufs[MAX_BUFS];
-#ifdef __PS3__
-static sys_mutex_t mx;
-static int mx_inited;
-static void init_mx(void) {
-    if (!mx_inited) {
-        sys_mutex_attr_t a;
-        sysMutexAttrInitialize(a);
-        sysMutexCreate(&mx, &a);
-        mx_inited = 1;
-    }
-}
-static void lock_mx(void) {
-    init_mx();
-    sysMutexLock(mx, 0);
-}
-#define LOCK_MX() lock_mx()
-#define UNLOCK_MX() sysMutexUnlock(mx)
+#ifdef __XBOX360__
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_MX() pthread_mutex_lock(&mx)
+#define UNLOCK_MX() pthread_mutex_unlock(&mx)
 #else
 static SDL_AudioDeviceID audio;
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
@@ -162,53 +146,36 @@ static void mix(void *ud, uint8_t *stream, int len) {
     if (wav) fwrite(out, 8, frames, wav);
 }
 
-#ifdef __PS3__
-static void ps3_audio_thread(void *arg) {
+#ifdef __XBOX360__
+static void *x360_audio_thread(void *arg) {
     (void)arg;
-    s32 rc = audioInit();
-    if (rc != 0 && (u32)rc != 0x80310701u) { rt_log("ps3 audioInit failed: 0x%x", (unsigned)rc); return; }
-    audioPortParam params = {
-        .numChannels = AUDIO_PORT_2CH,
-        .numBlocks = AUDIO_BLOCK_8,
-        .attrib = 0,
-        .level = 1.0f,
-    };
-    u32 port_num = 0;
-    rc = audioPortOpen(&params, &port_num);
-    if (rc != 0) { rt_log("ps3 audioPortOpen failed: 0x%x", (unsigned)rc); return; }
-    audioPortConfig cfg;
-    memset(&cfg, 0, sizeof cfg);
-    rc = audioGetPortConfig(port_num, &cfg);
-    if (rc != 0) { rt_log("ps3 audioGetPortConfig failed: 0x%x", (unsigned)rc); return; }
-    sys_event_queue_t q;
-    u64 qkey = 0;
-    rc = audioCreateNotifyEventQueue(&q, &qkey);
-    if (rc != 0) { rt_log("ps3 audioCreateNotifyEventQueue failed: 0x%x", (unsigned)rc); return; }
-    rc = audioSetNotifyEventQueue(qkey);
-    if (rc != 0) { rt_log("ps3 audioSetNotifyEventQueue failed: 0x%x", (unsigned)rc); return; }
-    rc = audioPortStart(port_num);
-    if (rc != 0) { rt_log("ps3 audioPortStart failed: 0x%x", (unsigned)rc); return; }
-    rt_log("ps3 audio started: port=%u base=0x%x readIdx=0x%x ch=%u blk=%u size=%u",
-           (unsigned)port_num, (unsigned)cfg.audioDataStart, (unsigned)cfg.readIndex,
-           (unsigned)cfg.channelCount, (unsigned)cfg.numBlocks, (unsigned)cfg.portSize);
-
-    /* cellAudio's readIndex points to a big-endian 64-bit block index (0..numBlocks-1). */
-    float *base = (float *)(uintptr_t)cfg.audioDataStart;
-    volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)cfg.readIndex;
-    u32 num_blocks = cfg.numBlocks ? cfg.numBlocks : AUDIO_BLOCK_8;
-    u32 next_blk = (u32)((*read_idx_ptr + 2) % num_blocks);
-    sysEventQueueDrain(q);
-    for (;;) {
-        sys_event_t ev;
-        if (sysEventQueueReceive(q, &ev, 0) != 0) continue;
-        u32 cur = (u32)(*read_idx_ptr % num_blocks);
-        u32 target = (cur + 3) % num_blocks;
-        while (next_blk != target) {
-            float *dst = base + next_blk * 2 * AUDIO_BLOCK_SAMPLES;
-            mix(NULL, (uint8_t *)dst, AUDIO_BLOCK_SAMPLES * 8);
-            next_blk = (next_blk + 1) % num_blocks;
-        }
+    NTSTATUS st = xsdk_audio_open(0);
+    if (!NT_SUCCESS(st)) {
+        rt_log("x360 xsdk_audio_open failed: 0x%08X", (unsigned)st);
+        return NULL;
     }
+    rt_log("x360 audio started (%d Hz, 256-sample planar 6ch)", OUT_RATE);
+    float stereo[XSDK_AUDIO_FRAME_SAMPLES * 2];
+    for (;;) {
+        float *frame = NULL;
+        st = xsdk_audio_next_frame(100, &frame);
+        if (st == STATUS_IO_TIMEOUT) continue;
+        if (!NT_SUCCESS(st)) {
+            rt_log("x360 xsdk_audio_next_frame stopped: 0x%08X", (unsigned)st);
+            break;
+        }
+        mix(NULL, (uint8_t *)stereo, XSDK_AUDIO_FRAME_SAMPLES * 8);
+        float *fl = frame + XSDK_AUDIO_FRONT_LEFT * XSDK_AUDIO_FRAME_SAMPLES;
+        float *fr = frame + XSDK_AUDIO_FRONT_RIGHT * XSDK_AUDIO_FRAME_SAMPLES;
+        for (int i = 0; i < XSDK_AUDIO_FRAME_SAMPLES; i++) {
+            fl[i] = stereo[2 * i];
+            fr[i] = stereo[2 * i + 1];
+        }
+        memset(frame + 2 * XSDK_AUDIO_FRAME_SAMPLES, 0,
+               (XSDK_AUDIO_CHANNELS - 2) * XSDK_AUDIO_FRAME_SAMPLES * sizeof(float));
+        xsdk_audio_queue_frame();
+    }
+    return NULL;
 }
 #endif
 
@@ -527,11 +494,11 @@ WINAPI(DirectSoundCreate8, "DSOUND#11", 3) {
         vt_listener = com_vtable(listener_vt, sizeof listener_vt / sizeof *listener_vt);
         ds_obj = com_new(vt_ds, 8);
         listener_obj = com_new(vt_listener, 8);
-#ifdef __PS3__
-        init_mx();
-        sys_ppu_thread_t athr;
-        s32 trc = sysThreadCreate(&athr, ps3_audio_thread, NULL, 900, 65536, 0, "sh4_audio");
-        if (trc != 0) rt_log("ps3 sh4_audio thread create failed: 0x%x", (unsigned)trc);
+#ifdef __XBOX360__
+        pthread_t athr;
+        int trc = pthread_create(&athr, NULL, x360_audio_thread, NULL);
+        if (trc == 0) pthread_detach(athr);
+        else rt_log("x360 audio thread create failed: %d", trc);
 #else
         SDL_InitSubSystem(SDL_INIT_AUDIO);
         SDL_AudioSpec want = {.freq = OUT_RATE, .format = AUDIO_F32SYS, .channels = 2, .samples = 1024, .callback = mix}, have;

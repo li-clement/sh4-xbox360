@@ -7,7 +7,7 @@
 
 /* Guest <-> host pointers. Guest address 0 stays NULL. */
 #define GPTR(va) ((va) ? (void *)XBOX_PTR(va) : NULL)
-#ifdef __PS3__
+#ifdef __XBOX360__
 uint32_t ps3_host_to_gva(const void *p);
 static inline uint32_t GVA(const void *p) { return p ? ps3_host_to_gva(p) : 0; }
 #else

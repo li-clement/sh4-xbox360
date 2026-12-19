@@ -1,9 +1,6 @@
 /* KERNEL32 and WINMM: files, threads, sync objects, time, resources. */
 #include "../runtime/rt.h"
 #include "../runtime/host.h"
-#ifdef __PS3__
-#include <sys/systime.h>
-#endif
 #include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
@@ -34,6 +31,43 @@ static int match_ci(const char *dir, const char *name, char *out, size_t n) {
     return found;
 }
 
+#ifdef __XBOX360__
+/* On Xenia/macXenos, game: is read-only (0xC0000022), while cache: is writable.
+ * On real Xbox 360 RGH HDD/USB, game: is writable so keep using it directly. */
+static const char *x360_save_root(void) {
+    static const char *root;
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+    if (root) return root;
+    pthread_mutex_lock(&mx);
+    if (!root) {
+        FILE *probe = fopen("game:/.wtest", "wb");
+        if (probe) {
+            fclose(probe);
+            unlink("game:/.wtest");
+            root = rt_game_dir;
+        } else {
+            root = "cache:";
+            mkdir("cache:/save", 0755);
+            struct stat st;
+            if (stat("cache:/save/sh4.sav", &st) != 0) {
+                FILE *in = fopen("game:/save/sh4.sav", "rb");
+                FILE *out = in ? fopen("cache:/save/sh4.sav", "wb") : NULL;
+                if (in && out) {
+                    char buf[16384];
+                    size_t n;
+                    while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+                }
+                if (in) fclose(in);
+                if (out) fclose(out);
+            }
+        }
+        rt_log("save root: %s", root);
+    }
+    pthread_mutex_unlock(&mx);
+    return root;
+}
+#endif
+
 const char *rt_path(const char *guest, char *out, size_t n) {
     char tmp[512];
     snprintf(tmp, sizeof tmp, "%s", guest);
@@ -48,13 +82,18 @@ const char *rt_path(const char *guest, char *out, size_t n) {
     if (!strncasecmp(p, "/SH4/", 5)) p += 5;       /* the folder GetFullPathNameA reports */
     while (*p == '/') p++;
     if (!strncmp(p, "./", 2)) p += 2;
-#ifdef __PS3__
+#ifdef __XBOX360__
+    const char *base_dir = rt_game_dir;
+#ifdef __XBOX360__
+    if (!strcasecmp(p, "save") || !strncasecmp(p, "save/", 5))
+        base_dir = x360_save_root();
+#endif
     struct stat st;
     if (*p) {
-        snprintf(out, n, "%s/%s", rt_game_dir, p);
+        snprintf(out, n, "%s/%s", base_dir, p);
         if (stat(out, &st) == 0) return out;
     }
-    size_t len = snprintf(out, n, "%s", rt_game_dir);
+    size_t len = snprintf(out, n, "%s", base_dir);
     for (const char *s = p; *s;) {
         size_t cl = strcspn(s, "/");
         char comp[256], real[256];
@@ -163,11 +202,7 @@ static uint32_t wait_one(uint32_t h, uint32_t ms) {
     Obj *o = obj(h);
     if (!o) return 0xFFFFFFFFu;
     struct timespec ts;
-#ifdef __PS3__
-    { u64 sec, nsec; sysGetCurrentTime(&sec, &nsec); ts.tv_sec = sec; ts.tv_nsec = nsec; }
-#else
     clock_gettime(CLOCK_REALTIME, &ts);
-#endif
     ts.tv_sec += ms / 1000;
     ts.tv_nsec += (ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -203,11 +238,7 @@ WINAPI(WaitForSingleObject, "WaitForSingleObject", 2) { return wait_one(ARG(0), 
 /* ponytail: PulseEvent's pulse counting is wait_one's only; a pulse while a thread waits here is lost. */
 static uint32_t wait_many(uint32_t n, uint32_t hs, uint32_t all, uint32_t ms) {
     struct timespec ts;
-#ifdef __PS3__
-    { u64 sec, nsec; sysGetCurrentTime(&sec, &nsec); ts.tv_sec = sec; ts.tv_nsec = nsec; }
-#else
     clock_gettime(CLOCK_REALTIME, &ts);
-#endif
     ts.tv_sec += ms / 1000;
     ts.tv_nsec += (ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -540,11 +571,11 @@ WINAPI(Sleep, "Sleep", 1) {
 /* ---- time ---- */
 
 static uint64_t now_ns(void) {
-#ifdef __PS3__
+#ifdef __XBOX360__
     uint64_t tb;
     __asm__ volatile("mftb %0" : "=r"(tb));
-    /* Cell PPU Time Base 固定频率 79.8 MHz (79,800,000 Hz) */
-    return (tb * 1000ull) / 79800000ull * 1000000ull + ((tb * 1000ull) % 79800000ull) * 1000000ull / 79800000ull;
+    /* Xenon Time Base 固定频率约 49.875 MHz (49,875,000 Hz) */
+    return (tb * 1000ull) / 49875000ull * 1000000ull + ((tb * 1000ull) % 49875000ull) * 1000000ull / 49875000ull;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -570,11 +601,7 @@ WINAPI(QueryPerformanceCounter, "QueryPerformanceCounter", 1) {
 /* FILETIME: 100 ns ticks since 1601. SYSTEMTIME: 8 WORDs. */
 static uint64_t filetime_now(void) {
     struct timespec ts;
-#ifdef __PS3__
-    { u64 sec, nsec; sysGetCurrentTime(&sec, &nsec); ts.tv_sec = sec; ts.tv_nsec = nsec; }
-#else
     clock_gettime(CLOCK_REALTIME, &ts);
-#endif
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull;
 }
 /* timegm, which newlib lacks: days from 1970-01-01 for a proleptic Gregorian date. */
@@ -599,11 +626,7 @@ WINAPI(GetSystemTimeAsFileTime, "GetSystemTimeAsFileTime", 1) {
 }
 WINAPI(GetLocalTime, "GetLocalTime", 1) {
     struct timespec ts;
-#ifdef __PS3__
-    { u64 sec, nsec; sysGetCurrentTime(&sec, &nsec); ts.tv_sec = sec; ts.tv_nsec = nsec; }
-#else
     clock_gettime(CLOCK_REALTIME, &ts);
-#endif
     struct tm tm;
     localtime_r(&ts.tv_sec, &tm);
     put_systemtime(ARG(0), utc_seconds(&tm), ts.tv_nsec / 1000000);
@@ -664,11 +687,7 @@ static void mm_timer_thread(void *unused) {
             if (t->live && t->due < next) next = t->due;
         }
         struct timespec ts;
-#ifdef __PS3__
-        { u64 sec, nsec; sysGetCurrentTime(&sec, &nsec); ts.tv_sec = sec; ts.tv_nsec = nsec; }
-#else
         clock_gettime(CLOCK_MONOTONIC, &ts);
-#endif
         uint64_t wait = next > now ? next - now : 0, abs_ns = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + wait;
         ts.tv_sec = abs_ns / 1000000000ull;
         ts.tv_nsec = abs_ns % 1000000000ull;
@@ -680,7 +699,7 @@ WINAPI(timeSetEvent, "timeSetEvent", 5) {
     if (!mm_thread_up) {
         pthread_condattr_t ca;
         pthread_condattr_init(&ca);
-#ifndef __PS3__
+#ifndef __XBOX360__
         pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
 #endif
         pthread_cond_init(&mm_cv, &ca);

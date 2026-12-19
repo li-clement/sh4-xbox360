@@ -1,7 +1,6 @@
 /* USER32, GDI32, ADVAPI32, OLE32: one SDL window and a minimal message loop. */
 #include "../runtime/rt.h"
-#ifdef __PS3__
-#include <sysutil/sysutil.h>
+#ifdef __XBOX360__
 #include <unistd.h>
 #else
 #include <SDL2/SDL.h>
@@ -71,8 +70,8 @@ static uint32_t wndproc;
 static int quit_posted;
 
 void rt_pump_events(void) {
-#ifdef __PS3__
-    sysUtilCheckCallback();
+#ifdef __XBOX360__
+    /* 阶段 1 无头启动：暂无窗口事件 */
 #else
     SDL_Event e;
     while (SDL_PollEvent(&e))
@@ -87,7 +86,7 @@ WINAPI(RegisterClassExA, "RegisterClassExA", 1) {
 }
 WINAPI(CreateWindowExA, "CreateWindowExA", 12) {
     if (rt_trace) rt_log("  CreateWindowExA(%s, %dx%d)", ARG(2) ? GSTR(ARG(2)) : "", ARG(6), ARG(7));
-#ifndef __PS3__
+#ifndef __XBOX360__
     if (!rt_window) {
         SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");  /* let SIGTERM/SIGINT stop the port */
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER))
@@ -147,7 +146,7 @@ static int next_message(uint32_t m, int remove) {
 }
 WINAPI(PeekMessageA, "PeekMessageA", 5) { return next_message(ARG(0), ARG(4) & 1); }
 WINAPI(GetMessageA, "GetMessageA", 4) {
-#ifdef __PS3__
+#ifdef __XBOX360__
     while (!next_message(ARG(0), 1)) usleep(1000);
 #else
     while (!next_message(ARG(0), 1)) SDL_Delay(1);

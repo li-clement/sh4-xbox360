@@ -26,3 +26,9 @@ __pycache__/
 *.vpo
 
 .DS_Store
+
+# Xbox 360 build outputs and logs.
+/build-x360/
+*.xex
+*.obj
+*.log

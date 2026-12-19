@@ -1,6 +1,6 @@
 /* What differs between Linux and the Switch: threads (and pausing them), the guest address window,
  * crash handlers and backtraces. */
-#ifndef __PS3__
+#ifndef __XBOX360__
 #include "host.h"
 #include "rt.h"
 #include <pthread.h>
