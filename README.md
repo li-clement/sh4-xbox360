@@ -4,7 +4,7 @@
 
 > **Status: Verified on `macXenos` (macOS native Metal fork of Xenia)—boots, plays FMVs, enters menus, runs the Room 302 cutscene, and supports live gameplay with audio, gamepad input, and saving. This repository contains no copyrighted game files.**
 
-*(To display a screenshot here, place your `macXenos` capture at `docs/screenshot_macxenos.png`.)*
+![Silent Hill 4: The Room title screen running in macXenos (Xbox 360)](docs/screenshot_macxenos.png)
 
 ## Overview
 

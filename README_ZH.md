@@ -4,7 +4,7 @@
 
 > **状态：已在 `macXenos`（Xenia 的 macOS Metal 原生分支）验证通过——可正常启动、播放过场动画、进入菜单、播放 302 房间过场并进入实机游玩（含音频、手柄输入与存档）。本仓库不包含任何游戏本体文件。**
 
-*（如需在此展示实机截图，可将 `macXenos` 截图放到 `docs/screenshot_macxenos.png`。）*
+![Silent Hill 4: The Room 在 macXenos (Xbox 360) 上的标题画面](docs/screenshot_macxenos.png)
 
 ## 这是什么
 
