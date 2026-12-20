@@ -20,6 +20,7 @@ set(RT_SRCS
     ${WIN32_SRCS}
     src/d3d8/d3d8_x360.c
     src/game/sh4.c
+    src/game/cheats.c
 )
 
 add_executable(sh4-x360 ${RT_SRCS} ${GEN_SRCS})
@@ -51,6 +52,7 @@ target_link_libraries(sh4-x360 PRIVATE m)
 if(COMMAND xsdk_add_shaders)
     xsdk_add_shaders(sh4-x360
         src/d3d8/sh4_x360.vert
+        src/d3d8/sh4_x360_rigid.vert
         src/d3d8/sh4_x360.frag
     )
 endif()

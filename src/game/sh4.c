@@ -3,6 +3,7 @@
  * `extern void sub_X_gen(void);` here is still generated, as sub_X_gen, for the replacement to call. */
 #include "../runtime/rt.h"
 #include "../runtime/host.h"
+#include "cheats.h"
 #include <math.h>
 
 /* The static CRT's memcpy (memmove semantics) and its second copy (0x57FE90, 0x576BC0): their jump tables sit
@@ -33,6 +34,7 @@ extern uint32_t rt_res_w, rt_res_h;
 static int ws;                 /* the screen is wider than 4:3 */
 static float hud_scale = 1.0f; /* a 4:3 area's share of the screen's width */
 static float hud_offset;       /* the extra width on each side, in the 2D's 640x480 units */
+float sh4_get_hud_scale(void) { return ws ? hud_scale : 1.0f; }
 
 static void ws_init(void) {
     float aspect = (float)rt_res_w / rt_res_h;
@@ -125,6 +127,34 @@ void sub_00564210(void) {
         g_esp += 4;  /* cdecl: the caller pops the arguments */
         return;
     }
+    /* 3D projected particles/billboards (e.g. Forest World candle flames/halos) already have Hor+
+     * hud_scale baked into their 0..512 X coordinates via sub_0055BF50, but mode 0/2 (Shader #0/#2)
+     * apply V_MENU_SCALE (hud_scale) a second time. Compensate around x=256 for per-vertex 3D Z
+     * calls (z_override < 0) and the 3D-projected positive-Z billboard calls (0x546123, 0x5461AE,
+     * 0x546598), excluding the 2D HUD overlay calls (0x4337C2, 0x433EA6). */
+    if (ws && from != 0x4337C2u && from != 0x433EA6u) {
+        uint32_t mode = ARG(13) & 0xFFu;
+        float z_override = ARGF(11);
+        int is_3d_proj = ((mode == 0u || mode == 2u) && z_override < 0.0f) ||
+                         from == 0x546123u || from == 0x5461AEu || from == 0x546598u;
+        if (is_3d_proj && hud_scale > 0.01f) {
+            float inv_hs = 1.0f / hud_scale;
+            uint32_t cnt0 = MEM32(0x12F6DC8u);
+            uint32_t cnt1 = MEM32(0x12F6DD4u);
+            if (cnt0 > 10000u) cnt0 = 10000u;
+            if (cnt1 > 10000u) cnt1 = 10000u;
+            for (uint32_t i = 0; i < cnt0; i++) {
+                uint32_t addr = 0x12F6DE0u + i * 0x1Cu;
+                float x = MEMF(addr);
+                MEMF_W(addr, 256.0f + (x - 256.0f) * inv_hs);
+            }
+            for (uint32_t i = 0; i < cnt1; i++) {
+                uint32_t addr = (0x12F6DE0u + 0x445C0u) + i * 0x1Cu;
+                float x = MEMF(addr);
+                MEMF_W(addr, 256.0f + (x - 256.0f) * inv_hs);
+            }
+        }
+    }
     sub_00564210_gen();
 }
 extern void sub_0042EAC0_gen(void);
@@ -162,8 +192,9 @@ static const struct { uint32_t from; uint8_t kind; } ov_calls[] = {
 };
 extern void sub_00563D20_gen(void);
 void sub_00563D20(void) {
+    uint32_t from = MEM32(g_esp);
+    if (from == 0x56FE2Fu || from == 0x570555u) cheat_notify_game_menu_frame();
     if (ws) {
-        uint32_t from = MEM32(g_esp);
         int kind = OV_FULL;
         for (size_t i = 0; i < sizeof ov_calls / sizeof *ov_calls; i++)
             if (ov_calls[i].from == from) { kind = ov_calls[i].kind; break; }

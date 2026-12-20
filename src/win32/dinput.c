@@ -1,5 +1,6 @@
 /* DINPUT8: a keyboard and one gamepad, read from SDL. */
 #include "../runtime/rt.h"
+#include "../game/cheats.h"
 #ifdef __XBOX360__
 #include <xsdk/kernel.h>
 #else
@@ -449,6 +450,12 @@ static uint32_t pad_pov(SDL_GameController *c) {  /* hundredths of a degree cloc
 static void pad_state(uint32_t dev, uint32_t out, uint32_t size) {
 #ifdef __XBOX360__
     int c = get_pad();
+    cheat_tick_memory();
+    if (c && cheat_handle_x360_pad(x360_pad_state.gamepad.buttons,
+                                   x360_pad_state.gamepad.thumb_lx,
+                                   x360_pad_state.gamepad.thumb_ly)) {
+        c = 0;  /* 作弊菜单打开时屏蔽透传给游戏本体的手柄输入 */
+    }
 #else
     SDL_GameController *c = get_pad();
 #endif
