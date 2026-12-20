@@ -128,6 +128,18 @@ typedef struct {
     int pos_off, pos_type;
     int diff_off;
     int tex_off;
+    uint8_t fast_kind;   /* 0=interp, 1=VS_FAST_MVP, 2=VS_FAST_OPOS, 3=VS_FAST_SKIN_LIT */
+    uint8_t has_rel;
+    uint8_t skin_bones, skin_pts, skin_rim;
+    int8_t pos_reg;
+    int8_t mvp_base;
+    int8_t col_kind;     /* 0=white(1,1,1,1), 1=v[col_reg], 2=c[col_reg] */
+    int8_t col_reg;
+    int8_t tex_kind;     /* 0=zero(0,0,0,1), 1=v[tex_reg], 2=c[tex_reg] */
+    int8_t tex_reg;
+    int16_t opos_inst;
+    uint32_t prof_verts;
+    uint32_t prof_draws;
 } XVS;
 
 static XVS vs_table[1024];
@@ -167,6 +179,7 @@ extern void xsdk_gpu_resolve_band(uint32_t target, const XsdkTexture *texture, c
                                   uint32_t top, uint32_t rows, bool clear_color, bool clear_depth);
 static uint32_t disp_w = 1280, disp_h = 720;
 static uint32_t cur_rt_w = 1280, cur_rt_h = 720;
+static uint32_t log_rt_w = 1280, log_rt_h = 720;
 static int cur_rt_no_depth = 0;
 static int target_bound = 0;
 static int rt_dirty = 0;
@@ -215,7 +228,7 @@ static XsdkTexture pending_tex_free[2][TEX_FREE_CAP];
 static int pending_tex_free_n[2];
 
 static int frame_draws;
-static uint32_t frame_vs_verts, frame_tex_uploads, frame_scratch_wraps;
+static uint32_t frame_vs_verts, frame_vs_fast_verts, frame_tex_uploads, frame_scratch_wraps;
 static uint64_t frame_vs_insts;
 
 /* 索引绘制顶点压缩表 */
@@ -354,8 +367,8 @@ static void xenos_init_once(void) {
     }
     disp_w = pw ? pw : 1280;
     disp_h = ph ? ph : 720;
-    cur_rt_w = disp_w;
-    cur_rt_h = disp_h;
+    cur_rt_w = log_rt_w = disp_w;
+    cur_rt_h = log_rt_h = disp_h;
     bb_backup_ready = NT_SUCCESS(xsdk_texture_create(&bb_backup_tex, XSDK_FORMAT_A8R8G8B8, disp_w, disp_h, 1, true)) ? 1 : 0;
 
     for (int i = 0; i < 256; i++) {
@@ -418,8 +431,11 @@ static void xenos_ensure_target(void) {
             h = (h > disp_h) ? disp_h : (h >> 1);
             rt_tiles = xsdk_gpu_target_tiles(w, h);
         }
-        cur_rt_w = (rtp->w && rtp->w <= w) ? rtp->w : w;
+        uint32_t gw = rtp->gpu_tex.width ? rtp->gpu_tex.width : w;
+        cur_rt_w = (gw <= w) ? gw : w;
         cur_rt_h = h;
+        log_rt_w = rtp->w ? rtp->w : cur_rt_w;
+        log_rt_h = rtp->h ? rtp->h : cur_rt_h;
         uint32_t bb_tiles = xsdk_gpu_target_tiles(disp_w, disp_h);
         int mode = 0;
         if (bb_tiles * 2u + rt_tiles * 2u <= XSDK_EDRAM_TILES) {
@@ -443,8 +459,8 @@ static void xenos_ensure_target(void) {
                    dbg_lrt, rt_frame, rtp->gpu_tex.address, rtp->w, rtp->h, w, h, rt_tiles, mode);
         }
     } else {
-        cur_rt_w = disp_w;
-        cur_rt_h = disp_h;
+        cur_rt_w = log_rt_w = disp_w;
+        cur_rt_h = log_rt_h = disp_h;
         xsdk_gpu_set_target(disp_w, disp_h);
     }
     target_bound = 1;
@@ -685,7 +701,14 @@ static uint32_t res_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t us
             }
         }
     } else if (t->is_rt && xenos_ready) {
-        if (NT_SUCCESS(xsdk_texture_create(&t->gpu_tex, XSDK_FORMAT_A8R8G8B8, w, h, 1, true))) {
+        /* 超出 10MB EDRAM 的离屏 RT（如 SH4 的 4096x4096 抓屏纹理）等比缩放到屏幕分辨率，避免半截黑屏/杂色条纹 */
+        uint32_t gw = w, gh = h;
+        if (xsdk_gpu_target_tiles(gw, gh) > XSDK_EDRAM_TILES) {
+            if (gw > disp_w) gw = disp_w;
+            if (gh > disp_h) gh = disp_h;
+            while (gh > 32u && xsdk_gpu_target_tiles(gw, gh) > XSDK_EDRAM_TILES) gh >>= 1;
+        }
+        if (NT_SUCCESS(xsdk_texture_create(&t->gpu_tex, XSDK_FORMAT_A8R8G8B8, gw, gh, 1, true))) {
             xsdk_texture_base_at_corner(&t->gpu_tex);
             t->gpu_ready = 1;
         }
@@ -1184,7 +1207,7 @@ static inline const float *vs_src_ptr(uint8_t type, uint16_t n, uint8_t sw, uint
     return tmp;
 }
 
-static void eval_vs_1_1(const XVS *vs, const Vec4 vin[16], const Vec4 c[96],
+static void eval_vs_1_1(const XVS *vs, const Vec4 vin[16], const Vec4 c[96], int skip_opos_idx,
                         Vec4 *oPos_out, Vec4 *oD0_out, Vec4 *oT0_out) {
     Vec4 regs[15];
     int max_r = vs->max_r;
@@ -1199,6 +1222,7 @@ static void eval_vs_1_1(const XVS *vs, const Vec4 vin[16], const Vec4 c[96],
     const XVsInst *insts = vs->insts;
     int n_insts = vs->n_insts;
     for (int i = 0; i < n_insts; i++) {
+        if (i == skip_opos_idx) continue;
         const XVsInst *ins = &insts[i];
         float t0[4], t1[4], t2[4];
         const float *p0 = NULL, *p1 = NULL, *p2 = NULL;
@@ -1596,6 +1620,8 @@ static void xenos_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va,
     volatile uint32_t *vbuf_mem = xenos_scratch_alloc(vbytes, &vbuf_addr);
 
     X360Vtx vbatch[32];
+    int vs_gpu_mvp = 0;
+    float vs_mvp[16];
     if (vs && vs->has_func) {
         if (vs->has_consts) {
             for (int k = 0; k < 96; k++)
@@ -1610,66 +1636,407 @@ static void xenos_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va,
             st_ptr[s] = vb ? (const uint8_t *)GPTR(vb->mem + (base_vtx + min_vtx) * xdev->stride[s]) : NULL;
             st_stride[s] = xdev->stride[s];
         }
-        int n_act = vs->n_active_in;
-        uint8_t act_reg[16];
-        const uint8_t *act_ptr[16];
-        uint32_t act_stride[16];
-        int act_type[16];
-        for (int a = 0; a < n_act; a++) {
-            uint8_t reg = vs->active_regs[a];
-            int st = vs->in[reg].stream;
-            act_reg[a] = reg;
-            act_type[a] = vs->in[reg].type;
-            if (st >= 0 && st < 16 && st_ptr[st]) {
-                act_ptr[a] = st_ptr[st] + (uint32_t)vs->in[reg].off;
-                act_stride[a] = st_stride[st];
-            } else {
-                act_ptr[a] = NULL;
-                act_stride[a] = 0;
-            }
-        }
         int col_mode = col_tex_only ? 1 : (col_tfactor ? 2 : 0);
         int alp_mode = (psk == PS_CONST_ALPHA || psk == PS_MUL_CONST_ALPHA) ? 3 :
                        (alp_tex_only ? 1 : (alp_tfactor ? 2 : 0));
 
+        vs->prof_verts += shade_verts;
+        vs->prof_draws++;
         frame_vs_verts += shade_verts;
-        frame_vs_insts += (uint64_t)shade_verts * (uint64_t)vs->n_insts;
-        const Vec4 *vsc_vec = (const Vec4 *)xdev->vsc;
-        for (uint32_t base = 0; base < shade_verts; base += 32) {
-            uint32_t cnt = shade_verts - base;
-            if (cnt > 32) cnt = 32;
-            for (uint32_t b = 0; b < cnt; b++) {
-                uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
-                Vec4 vin[16];
-                for (int a = 0; a < n_act; a++) {
-                    uint8_t reg = act_reg[a];
-                    if (act_ptr[a]) {
-                        read_vs_attr_ptr(act_ptr[a] + src_i * act_stride[a], act_type[a], vin[reg].f);
+
+        if (vs->fast_kind == 1 || vs->fast_kind == 2 || vs->fast_kind == 3) {
+            const float *m0 = xdev->vsc[vs->mvp_base + 0];
+            const float *m1 = xdev->vsc[vs->mvp_base + 1];
+            const float *m2 = xdev->vsc[vs->mvp_base + 2];
+            const float *m3 = xdev->vsc[vs->mvp_base + 3];
+            vs_mvp[0]  = m0[0]; vs_mvp[1]  = m1[0]; vs_mvp[2]  = m2[0]; vs_mvp[3]  = m3[0];
+            vs_mvp[4]  = m0[1]; vs_mvp[5]  = m1[1]; vs_mvp[6]  = m2[1]; vs_mvp[7]  = m3[1];
+            vs_mvp[8]  = m0[2]; vs_mvp[9]  = m1[2]; vs_mvp[10] = m2[2]; vs_mvp[11] = m3[2];
+            vs_mvp[12] = m0[3]; vs_mvp[13] = m1[3]; vs_mvp[14] = m2[3]; vs_mvp[15] = m3[3];
+            vs_gpu_mvp = 1;
+        }
+
+        if (vs->fast_kind == 1) {
+            /* VS_FAST_MVP: 刚体变换完全交给 Xenos GPU 顶点着色器 */
+            frame_vs_fast_verts += shade_verts;
+            int pr = vs->pos_reg;
+            int ps_st = vs->in[pr].stream;
+            const uint8_t *pptr = (ps_st >= 0 && ps_st < 16 && st_ptr[ps_st]) ? (st_ptr[ps_st] + (uint32_t)vs->in[pr].off) : NULL;
+            uint32_t pstr = (ps_st >= 0 && ps_st < 16) ? st_stride[ps_st] : 0;
+            int ptype = vs->in[pr].type & 7;
+
+            const uint8_t *cptr = NULL;
+            uint32_t cstr = 0;
+            int ctype = 0;
+            float cr_c = 1.0f, cg_c = 1.0f, cb_c = 1.0f, ca_c = 1.0f;
+            if (vs->col_kind == 1) {
+                int cr = vs->col_reg;
+                int cs_st = vs->in[cr].stream;
+                if (cs_st >= 0 && cs_st < 16 && st_ptr[cs_st]) {
+                    cptr = st_ptr[cs_st] + (uint32_t)vs->in[cr].off;
+                    cstr = st_stride[cs_st];
+                    ctype = vs->in[cr].type & 7;
+                }
+            } else if (vs->col_kind == 2) {
+                const float *cv = xdev->vsc[vs->col_reg];
+                cr_c = cv[0]; cg_c = cv[1]; cb_c = cv[2]; ca_c = cv[3];
+            }
+
+            const uint8_t *tptr = NULL;
+            uint32_t tstr = 0;
+            int ttype = 0;
+            float tu_c = 0.0f, tv_c = 0.0f;
+            if (vs->tex_kind == 1) {
+                int tr = vs->tex_reg;
+                int ts_st = vs->in[tr].stream;
+                if (ts_st >= 0 && ts_st < 16 && st_ptr[ts_st]) {
+                    tptr = st_ptr[ts_st] + (uint32_t)vs->in[tr].off;
+                    tstr = st_stride[ts_st];
+                    ttype = vs->in[tr].type & 7;
+                }
+            } else if (vs->tex_kind == 2) {
+                const float *tv = xdev->vsc[vs->tex_reg];
+                tu_c = tv[0]; tv_c = tv[1];
+            }
+
+            float cr_fix = (col_mode == 1) ? 1.0f : (col_mode == 2 ? tf_r : clamp01(cr_c));
+            float cg_fix = (col_mode == 1) ? 1.0f : (col_mode == 2 ? tf_g : clamp01(cg_c));
+            float cb_fix = (col_mode == 1) ? 1.0f : (col_mode == 2 ? tf_b : clamp01(cb_c));
+            if (col_comp && (col_mode != 0 || !cptr)) { cr_fix = 1.0f - cr_fix; cg_fix = 1.0f - cg_fix; cb_fix = 1.0f - cb_fix; }
+            float ca_fix = (alp_mode == 3) ? ps_a : (alp_mode == 1 ? 1.0f : (alp_mode == 2 ? tf_a : clamp01(ca_c)));
+            if (alp_comp && (alp_mode != 0 || !cptr)) ca_fix = 1.0f - ca_fix;
+
+            int need_col_v = (cptr != NULL) && (col_mode == 0 || alp_mode == 0);
+            for (uint32_t base = 0; base < shade_verts; base += 32) {
+                uint32_t cnt = shade_verts - base;
+                if (cnt > 32) cnt = 32;
+                for (uint32_t b = 0; b < cnt; b++) {
+                    uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
+                    X360Vtx *vo = &vbatch[b];
+                    if (pptr) {
+                        const uint8_t *pp = pptr + src_i * pstr;
+                        if (ptype == 2) {
+                            vo->x = rd_f32le(pp);
+                            vo->y = rd_f32le(pp + 4);
+                            vo->z = rd_f32le(pp + 8);
+                            vo->w = 1.0f;
+                        } else {
+                            float tmp[4];
+                            read_vs_attr_ptr(pp, ptype, tmp);
+                            vo->x = tmp[0]; vo->y = tmp[1]; vo->z = tmp[2]; vo->w = tmp[3];
+                        }
                     } else {
-                        vin[reg].f[0] = 0.0f; vin[reg].f[1] = 0.0f; vin[reg].f[2] = 0.0f; vin[reg].f[3] = 1.0f;
+                        vo->x = 0.0f; vo->y = 0.0f; vo->z = 0.0f; vo->w = 1.0f;
+                    }
+                    if (need_col_v) {
+                        float tmp[4];
+                        const uint8_t *cp = cptr + src_i * cstr;
+                        if (ctype == 4) {
+                            uint32_t cc = rd_u32le(cp);
+                            tmp[0] = ((cc >> 16) & 0xFF) * (1.0f / 255.0f);
+                            tmp[1] = ((cc >> 8) & 0xFF) * (1.0f / 255.0f);
+                            tmp[2] = (cc & 0xFF) * (1.0f / 255.0f);
+                            tmp[3] = ((cc >> 24) & 0xFF) * (1.0f / 255.0f);
+                        } else {
+                            read_vs_attr_ptr(cp, ctype, tmp);
+                        }
+                        if (col_mode == 0) {
+                            float r = clamp01(tmp[0]), g = clamp01(tmp[1]), bl = clamp01(tmp[2]);
+                            if (col_comp) { r = 1.0f - r; g = 1.0f - g; bl = 1.0f - bl; }
+                            vo->r = r; vo->g = g; vo->b = bl;
+                        } else {
+                            vo->r = cr_fix; vo->g = cg_fix; vo->b = cb_fix;
+                        }
+                        if (alp_mode == 0) {
+                            float a = clamp01(tmp[3]);
+                            if (alp_comp) a = 1.0f - a;
+                            vo->a = a;
+                        } else {
+                            vo->a = ca_fix;
+                        }
+                    } else {
+                        vo->r = cr_fix; vo->g = cg_fix; vo->b = cb_fix; vo->a = ca_fix;
+                    }
+                    if (tptr) {
+                        const uint8_t *tp = tptr + src_i * tstr;
+                        if (ttype == 1) {
+                            vo->u = rd_f32le(tp);
+                            vo->v = rd_f32le(tp + 4);
+                        } else {
+                            float tmp[4];
+                            read_vs_attr_ptr(tp, ttype, tmp);
+                            vo->u = tmp[0]; vo->v = tmp[1];
+                        }
+                    } else {
+                        vo->u = tu_c; vo->v = tv_c;
                     }
                 }
-                Vec4 oPos, oD0, oT0;
-                eval_vs_1_1(vs, vin, vsc_vec, &oPos, &oD0, &oT0);
-                X360Vtx *vo = &vbatch[b];
-                vo->x = oPos.f[0]; vo->y = oPos.f[1]; vo->z = oPos.f[2]; vo->w = oPos.f[3];
-                if (col_mode == 0) {
-                    vo->r = clamp01(oD0.f[0]); vo->g = clamp01(oD0.f[1]); vo->b = clamp01(oD0.f[2]);
-                } else if (col_mode == 1) {
-                    vo->r = 1.0f; vo->g = 1.0f; vo->b = 1.0f;
-                } else {
-                    vo->r = tf_r; vo->g = tf_g; vo->b = tf_b;
-                }
-                if (col_comp) { vo->r = 1.0f - vo->r; vo->g = 1.0f - vo->g; vo->b = 1.0f - vo->b; }
-                vo->a = (alp_mode == 3) ? ps_a : ((alp_mode == 0) ? clamp01(oD0.f[3]) : (alp_mode == 1 ? 1.0f : tf_a));
-                if (alp_comp) vo->a = 1.0f - vo->a;
-                vo->u = oT0.f[0];
-                vo->v = oT0.f[1];
+                volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
+                const uint32_t *src32 = (const uint32_t *)vbatch;
+                uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
+                for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
             }
-            volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
-            const uint32_t *src32 = (const uint32_t *)vbatch;
-            uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
-            for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
+        } else if (vs->fast_kind == 3) {
+            /* VS_FAST_SKIN_LIT: 原生 C 展开角色骨骼蒙皮 + 点光/方向光 + GPU 硬件 MVP(c10..c13) */
+            frame_vs_fast_verts += shade_verts;
+            int nb = vs->skin_bones, np = vs->skin_pts, hrim = vs->skin_rim;
+            const uint8_t *pptr = (vs->in[0].stream >= 0 && vs->in[0].stream < 16 && st_ptr[vs->in[0].stream]) ? (st_ptr[vs->in[0].stream] + (uint32_t)vs->in[0].off) : NULL;
+            uint32_t pstr = (vs->in[0].stream >= 0 && vs->in[0].stream < 16) ? st_stride[vs->in[0].stream] : 0;
+            int ptype = vs->in[0].type & 7;
+
+            const uint8_t *nptr = (vs->in[1].stream >= 0 && vs->in[1].stream < 16 && st_ptr[vs->in[1].stream]) ? (st_ptr[vs->in[1].stream] + (uint32_t)vs->in[1].off) : NULL;
+            uint32_t nstr = (vs->in[1].stream >= 0 && vs->in[1].stream < 16) ? st_stride[vs->in[1].stream] : 0;
+            int ntype = vs->in[1].type & 7;
+
+            const uint8_t *tptr = (vs->in[2].stream >= 0 && vs->in[2].stream < 16 && st_ptr[vs->in[2].stream]) ? (st_ptr[vs->in[2].stream] + (uint32_t)vs->in[2].off) : NULL;
+            uint32_t tstr = (vs->in[2].stream >= 0 && vs->in[2].stream < 16) ? st_stride[vs->in[2].stream] : 0;
+            int ttype = vs->in[2].type & 7;
+
+            const uint8_t *iptr = (vs->in[3].stream >= 0 && vs->in[3].stream < 16 && st_ptr[vs->in[3].stream]) ? (st_ptr[vs->in[3].stream] + (uint32_t)vs->in[3].off) : NULL;
+            uint32_t istr = (vs->in[3].stream >= 0 && vs->in[3].stream < 16) ? st_stride[vs->in[3].stream] : 0;
+            int itype = vs->in[3].type & 7;
+
+            const uint8_t *wptr = (nb > 1 && vs->in[4].stream >= 0 && vs->in[4].stream < 16 && st_ptr[vs->in[4].stream]) ? (st_ptr[vs->in[4].stream] + (uint32_t)vs->in[4].off) : NULL;
+            uint32_t wstr = (nb > 1 && vs->in[4].stream >= 0 && vs->in[4].stream < 16) ? st_stride[vs->in[4].stream] : 0;
+            int wtype = (nb > 1) ? (vs->in[4].type & 7) : 0;
+
+            const float (*cc)[4] = xdev->vsc;
+            const float c0x = cc[0][0], c0y = cc[0][1], c0z = cc[0][2];
+            const float c1x = cc[1][0], c1y = cc[1][1], c1w = cc[1][3];
+            const float c5x = cc[5][0], c5y = cc[5][1], c5z = cc[5][2], c5w = cc[5][3];
+            const float c8x = cc[8][0], c8y = cc[8][1], c8z = cc[8][2], c8w = cc[8][3];
+            const float c9x = cc[9][0], c9y = cc[9][1], c9z = cc[9][2], c9w = cc[9][3];
+            const float d0x = cc[14][0], d0y = cc[14][1], d0z = cc[14][2];
+            const float d1x = cc[15][0], d1y = cc[15][1], d1z = cc[15][2];
+            const float d2x = cc[16][0], d2y = cc[16][1], d2z = cc[16][2];
+            const float dc0x = cc[18][0], dc0y = cc[18][1], dc0z = cc[18][2];
+            const float dc1x = cc[19][0], dc1y = cc[19][1], dc1z = cc[19][2];
+            const float dc2x = cc[20][0], dc2y = cc[20][1], dc2z = cc[20][2];
+            const float base_a = c1w * c8w + c9w;
+            int need_lit = (col_mode == 0) || (alp_mode == 0 && hrim);
+
+            for (uint32_t base = 0; base < shade_verts; base += 32) {
+                uint32_t cnt = shade_verts - base;
+                if (cnt > 32) cnt = 32;
+                for (uint32_t b = 0; b < cnt; b++) {
+                    uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
+                    float v0x = 0.0f, v0y = 0.0f, v0z = 0.0f, v0w = 1.0f;
+                    if (pptr) {
+                        const uint8_t *pp = pptr + src_i * pstr;
+                        if (ptype == 2) {
+                            v0x = rd_f32le(pp); v0y = rd_f32le(pp + 4); v0z = rd_f32le(pp + 8);
+                        } else {
+                            float tmp[4]; read_vs_attr_ptr(pp, ptype, tmp);
+                            v0x = tmp[0]; v0y = tmp[1]; v0z = tmp[2]; v0w = tmp[3];
+                        }
+                    }
+                    float v1x = 0.0f, v1y = 0.0f, v1z = 0.0f;
+                    if (need_lit && nptr) {
+                        const uint8_t *np_p = nptr + src_i * nstr;
+                        if (ntype == 2) {
+                            v1x = rd_f32le(np_p); v1y = rd_f32le(np_p + 4); v1z = rd_f32le(np_p + 8);
+                        } else {
+                            float tmp[4]; read_vs_attr_ptr(np_p, ntype, tmp);
+                            v1x = tmp[0]; v1y = tmp[1]; v1z = tmp[2];
+                        }
+                    }
+                    int bi[4] = {0, 0, 0, 0};
+                    if (iptr) {
+                        const uint8_t *ip = iptr + src_i * istr;
+                        if (itype == 5) {
+                            uint32_t raw = rd_u32le(ip);
+                            bi[0] = (int)(raw & 0xFFu);
+                            bi[1] = (int)((raw >> 8) & 0xFFu);
+                            bi[2] = (int)((raw >> 16) & 0xFFu);
+                            bi[3] = (int)((raw >> 24) & 0xFFu);
+                        } else {
+                            float tmp[4]; read_vs_attr_ptr(ip, itype, tmp);
+                            bi[0] = fast_round_a0(tmp[0]); bi[1] = fast_round_a0(tmp[1]);
+                            bi[2] = fast_round_a0(tmp[2]); bi[3] = fast_round_a0(tmp[3]);
+                        }
+                    }
+                    float bw[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                    if (nb > 1 && wptr) {
+                        const uint8_t *wp = wptr + src_i * wstr;
+                        if (wtype == 3) {
+                            bw[0] = rd_f32le(wp); bw[1] = rd_f32le(wp + 4);
+                            bw[2] = rd_f32le(wp + 8); bw[3] = rd_f32le(wp + 12);
+                        } else if (wtype == 2) {
+                            bw[0] = rd_f32le(wp); bw[1] = rd_f32le(wp + 4); bw[2] = rd_f32le(wp + 8); bw[3] = 1.0f;
+                        } else if (wtype == 1) {
+                            bw[0] = rd_f32le(wp); bw[1] = rd_f32le(wp + 4); bw[2] = 0.0f; bw[3] = 1.0f;
+                        } else {
+                            read_vs_attr_ptr(wp, wtype, bw);
+                        }
+                    }
+
+                    float r0x = 0.0f, r0y = 0.0f, r0z = 0.0f;
+                    float r1x = 0.0f, r1y = 0.0f, r1z = 0.0f;
+                    int b0 = bi[0];
+                    if ((unsigned)b0 <= 93u) {
+                        const float *m0 = cc[b0], *m1 = cc[b0 + 1], *m2 = cc[b0 + 2];
+                        r0x = v0x * m0[0] + v0y * m0[1] + v0z * m0[2] + v0w * m0[3];
+                        r0y = v0x * m1[0] + v0y * m1[1] + v0z * m1[2] + v0w * m1[3];
+                        r0z = v0x * m2[0] + v0y * m2[1] + v0z * m2[2] + v0w * m2[3];
+                        if (need_lit) {
+                            r1x = v1x * m0[0] + v1y * m0[1] + v1z * m0[2];
+                            r1y = v1x * m1[0] + v1y * m1[1] + v1z * m1[2];
+                            r1z = v1x * m2[0] + v1y * m2[1] + v1z * m2[2];
+                        }
+                    }
+                    if (nb > 1) {
+                        float w0 = bw[0];
+                        r0x *= w0; r0y *= w0; r0z *= w0;
+                        if (need_lit) { r1x *= w0; r1y *= w0; r1z *= w0; }
+                        for (int kb = 1; kb < nb; kb++) {
+                            int bk = bi[kb];
+                            float wk = bw[kb];
+                            if ((unsigned)bk <= 93u) {
+                                const float *m0 = cc[bk], *m1 = cc[bk + 1], *m2 = cc[bk + 2];
+                                r0x += (v0x * m0[0] + v0y * m0[1] + v0z * m0[2] + v0w * m0[3]) * wk;
+                                r0y += (v0x * m1[0] + v0y * m1[1] + v0z * m1[2] + v0w * m1[3]) * wk;
+                                r0z += (v0x * m2[0] + v0y * m2[1] + v0z * m2[2] + v0w * m2[3]) * wk;
+                                if (need_lit) {
+                                    r1x += (v1x * m0[0] + v1y * m0[1] + v1z * m0[2]) * wk;
+                                    r1y += (v1x * m1[0] + v1y * m1[1] + v1z * m1[2]) * wk;
+                                    r1z += (v1x * m2[0] + v1y * m2[1] + v1z * m2[2]) * wk;
+                                }
+                            }
+                        }
+                    }
+
+                    X360Vtx *vo = &vbatch[b];
+                    vo->x = r0x; vo->y = r0y; vo->z = r0z; vo->w = c1w;
+
+                    float od0r = 1.0f, od0g = 1.0f, od0b = 1.0f, od0a = base_a;
+                    if (need_lit) {
+                        float invn = fast_rsq(r1x * r1x + r1y * r1y + r1z * r1z);
+                        r1x *= invn; r1y *= invn; r1z *= invn;
+                        if (col_mode == 0) {
+                            float lr = c0x, lg = c0y, lb = c0z;
+                            for (int kp = 0; kp < np; kp++) {
+                                int pb = 22 + 3 * kp;
+                                float dx = r0x - cc[pb][0], dy = r0y - cc[pb][1], dz = r0z - cc[pb][2];
+                                float invd = fast_rsq(dx * dx + dy * dy + dz * dz);
+                                float nd = (dx * r1x + dy * r1y + dz * r1z) * invd;
+                                float at = invd * cc[pb + 2][0] + cc[pb + 2][1];
+                                if (nd < c0x) nd = c0x;
+                                if (nd > c1x) nd = c1x;
+                                if (at < c0y) at = c0y;
+                                if (at > c1y) at = c1y;
+                                float pw = nd * at;
+                                lr += pw * cc[pb + 1][0];
+                                lg += pw * cc[pb + 1][1];
+                                lb += pw * cc[pb + 1][2];
+                            }
+                            float dd0 = r1x * d0x + r1y * d0y + r1z * d0z;
+                            float dd1 = r1x * d1x + r1y * d1y + r1z * d1z;
+                            float dd2 = r1x * d2x + r1y * d2y + r1z * d2z;
+                            if (dd0 < c0x) dd0 = c0x;
+                            if (dd1 < c0y) dd1 = c0y;
+                            if (dd2 < c0z) dd2 = c0z;
+                            lr += dd0 * dc0x + dd1 * dc1x + dd2 * dc2x;
+                            lg += dd0 * dc0y + dd1 * dc1y + dd2 * dc2y;
+                            lb += dd0 * dc0z + dd1 * dc1z + dd2 * dc2z;
+                            od0r = lr * c8x + c9x;
+                            od0g = lg * c8y + c9y;
+                            od0b = lb * c8z + c9z;
+                        }
+                        if (hrim) od0a = (r1x * c5x + r1y * c5y + r1z * c5z) + c5w;
+                    }
+
+                    if (col_mode == 0) {
+                        vo->r = clamp01(od0r); vo->g = clamp01(od0g); vo->b = clamp01(od0b);
+                    } else if (col_mode == 1) {
+                        vo->r = 1.0f; vo->g = 1.0f; vo->b = 1.0f;
+                    } else {
+                        vo->r = tf_r; vo->g = tf_g; vo->b = tf_b;
+                    }
+                    if (col_comp) { vo->r = 1.0f - vo->r; vo->g = 1.0f - vo->g; vo->b = 1.0f - vo->b; }
+                    vo->a = (alp_mode == 3) ? ps_a : ((alp_mode == 0) ? clamp01(od0a) : (alp_mode == 1 ? 1.0f : tf_a));
+                    if (alp_comp) vo->a = 1.0f - vo->a;
+
+                    if (tptr) {
+                        const uint8_t *tp = tptr + src_i * tstr;
+                        if (ttype == 1) {
+                            vo->u = rd_f32le(tp); vo->v = rd_f32le(tp + 4);
+                        } else {
+                            float tmp[4]; read_vs_attr_ptr(tp, ttype, tmp);
+                            vo->u = tmp[0]; vo->v = tmp[1];
+                        }
+                    } else {
+                        vo->u = 0.0f; vo->v = 0.0f;
+                    }
+                }
+                volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
+                const uint32_t *src32 = (const uint32_t *)vbatch;
+                uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
+                for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
+            }
+        } else {
+            int n_act = vs->n_active_in;
+            uint8_t act_reg[16];
+            const uint8_t *act_ptr[16];
+            uint32_t act_stride[16];
+            int act_type[16];
+            for (int a = 0; a < n_act; a++) {
+                uint8_t reg = vs->active_regs[a];
+                int st = vs->in[reg].stream;
+                act_reg[a] = reg;
+                act_type[a] = vs->in[reg].type;
+                if (st >= 0 && st < 16 && st_ptr[st]) {
+                    act_ptr[a] = st_ptr[st] + (uint32_t)vs->in[reg].off;
+                    act_stride[a] = st_stride[st];
+                } else {
+                    act_ptr[a] = NULL;
+                    act_stride[a] = 0;
+                }
+            }
+            int skip_opos = (vs->fast_kind == 2) ? (int)vs->opos_inst : -1;
+            int eff_insts = vs->n_insts - (skip_opos >= 0 ? 1 : 0);
+            frame_vs_insts += (uint64_t)shade_verts * (uint64_t)(eff_insts > 0 ? eff_insts : 0);
+            const Vec4 *vsc_vec = (const Vec4 *)xdev->vsc;
+            for (uint32_t base = 0; base < shade_verts; base += 32) {
+                uint32_t cnt = shade_verts - base;
+                if (cnt > 32) cnt = 32;
+                for (uint32_t b = 0; b < cnt; b++) {
+                    uint32_t src_i = use_remap ? (uint32_t)vtx_src_list[base + b] : (vtx_lo + base + b);
+                    Vec4 vin[16];
+                    for (int a = 0; a < n_act; a++) {
+                        uint8_t reg = act_reg[a];
+                        if (act_ptr[a]) {
+                            read_vs_attr_ptr(act_ptr[a] + src_i * act_stride[a], act_type[a], vin[reg].f);
+                        } else {
+                            vin[reg].f[0] = 0.0f; vin[reg].f[1] = 0.0f; vin[reg].f[2] = 0.0f; vin[reg].f[3] = 1.0f;
+                        }
+                    }
+                    Vec4 oPos, oD0, oT0;
+                    eval_vs_1_1(vs, vin, vsc_vec, skip_opos, &oPos, &oD0, &oT0);
+                    X360Vtx *vo = &vbatch[b];
+                    if (skip_opos >= 0) {
+                        const float *pf = vin[vs->pos_reg].f;
+                        vo->x = pf[0]; vo->y = pf[1]; vo->z = pf[2]; vo->w = pf[3];
+                    } else {
+                        vo->x = oPos.f[0]; vo->y = oPos.f[1]; vo->z = oPos.f[2]; vo->w = oPos.f[3];
+                    }
+                    if (col_mode == 0) {
+                        vo->r = clamp01(oD0.f[0]); vo->g = clamp01(oD0.f[1]); vo->b = clamp01(oD0.f[2]);
+                    } else if (col_mode == 1) {
+                        vo->r = 1.0f; vo->g = 1.0f; vo->b = 1.0f;
+                    } else {
+                        vo->r = tf_r; vo->g = tf_g; vo->b = tf_b;
+                    }
+                    if (col_comp) { vo->r = 1.0f - vo->r; vo->g = 1.0f - vo->g; vo->b = 1.0f - vo->b; }
+                    vo->a = (alp_mode == 3) ? ps_a : ((alp_mode == 0) ? clamp01(oD0.f[3]) : (alp_mode == 1 ? 1.0f : tf_a));
+                    if (alp_comp) vo->a = 1.0f - vo->a;
+                    vo->u = oT0.f[0];
+                    vo->v = oT0.f[1];
+                }
+                volatile uint32_t *dst = vbuf_mem + (base * (uint32_t)sizeof(X360Vtx)) / 4u;
+                const uint32_t *src32 = (const uint32_t *)vbatch;
+                uint32_t nwords = (cnt * (uint32_t)sizeof(X360Vtx)) / 4u;
+                for (uint32_t w = 0; w < nwords; w++) dst[w] = src32[w];
+            }
         }
     } else {
         int has_normal = (fvf & 0x10) != 0;
@@ -1727,13 +2094,19 @@ static void xenos_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va,
     }
     xsdk_gpu_invalidate(vbuf_addr, vbytes);
 
-    /* Viewport & Scissor */
-    float vpx = xdev->vp_x >= 0.0f ? xdev->vp_x : 0.0f;
-    float vpy = xdev->vp_y >= 0.0f ? xdev->vp_y : 0.0f;
-    float vpw = xdev->vp_w > 0.0f ? xdev->vp_w : (float)cur_rt_w;
-    float vph = xdev->vp_h > 0.0f ? xdev->vp_h : (float)cur_rt_h;
-    if (vpx + vpw > (float)cur_rt_w) vpw = (float)cur_rt_w - vpx;
-    if (vpy + vph > (float)cur_rt_h) vph = (float)cur_rt_h - vpy;
+    /* Viewport & Scissor（支持逻辑 RT 与物理 EDRAM RT 比例映射） */
+    float lvpx = xdev->vp_x >= 0.0f ? xdev->vp_x : 0.0f;
+    float lvpy = xdev->vp_y >= 0.0f ? xdev->vp_y : 0.0f;
+    float lvpw = xdev->vp_w > 0.0f ? xdev->vp_w : (float)log_rt_w;
+    float lvph = xdev->vp_h > 0.0f ? xdev->vp_h : (float)log_rt_h;
+    if (lvpx + lvpw > (float)log_rt_w) lvpw = (float)log_rt_w - lvpx;
+    if (lvpy + lvph > (float)log_rt_h) lvph = (float)log_rt_h - lvpy;
+    if (lvpw < 1.0f) { lvpx = 0.0f; lvpw = (float)log_rt_w; }
+    if (lvph < 1.0f) { lvpy = 0.0f; lvph = (float)log_rt_h; }
+    float sx = (log_rt_w != cur_rt_w && log_rt_w > 0) ? ((float)cur_rt_w / (float)log_rt_w) : 1.0f;
+    float sy = (log_rt_h != cur_rt_h && log_rt_h > 0) ? ((float)cur_rt_h / (float)log_rt_h) : 1.0f;
+    float vpx = lvpx * sx, vpy = lvpy * sy;
+    float vpw = lvpw * sx, vph = lvph * sy;
     if (vpw < 1.0f) { vpx = 0.0f; vpw = (float)cur_rt_w; }
     if (vph < 1.0f) { vpy = 0.0f; vph = (float)cur_rt_h; }
     float zmin = xdev->vp_minz, zmax = xdev->vp_maxz;
@@ -1752,14 +2125,14 @@ static void xenos_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va,
     /* MVP 矩阵（列主序传给 GLSL pc.mvp * a_pos） */
     float mvp[16];
     if (vs && vs->has_func) {
-        memcpy(mvp, identity16, 64);
+        memcpy(mvp, vs_gpu_mvp ? vs_mvp : identity16, 64);
     } else if (rhw) {
         memset(mvp, 0, sizeof mvp);
-        mvp[0]  = 2.0f / vpw;
-        mvp[5]  = -2.0f / vph;
+        mvp[0]  = 2.0f / lvpw;
+        mvp[5]  = -2.0f / lvph;
         mvp[10] = 1.0f;
-        mvp[12] = -1.0f - 2.0f * vpx / vpw;
-        mvp[13] =  1.0f + 2.0f * vpy / vph;
+        mvp[12] = -1.0f - 2.0f * lvpx / lvpw;
+        mvp[13] =  1.0f + 2.0f * lvpy / lvph;
         mvp[15] = 1.0f;
     } else {
         float mv[16];
@@ -2233,10 +2606,11 @@ METHOD(dev_Present, 5) {
     {
         static struct timeval perf_t0;
         static int perf_f0;
-        static uint32_t int_draws, int_vs_verts, int_tex_up, int_swraps;
+        static uint32_t int_draws, int_vs_verts, int_vs_fast_verts, int_tex_up, int_swraps;
         static uint64_t int_vs_insts;
         int_draws += (uint32_t)frame_draws;
         int_vs_verts += frame_vs_verts;
+        int_vs_fast_verts += frame_vs_fast_verts;
         int_vs_insts += frame_vs_insts;
         int_tex_up += frame_tex_uploads;
         int_swraps += frame_scratch_wraps;
@@ -2250,13 +2624,33 @@ METHOD(dev_Present, 5) {
             double dt = (double)(now.tv_sec - perf_t0.tv_sec) + (double)(now.tv_usec - perf_t0.tv_usec) * 1e-6;
             int df = rt_frame - perf_f0;
             double fps = dt > 0.001 ? ((double)df / dt) : 0.0;
-            uint32_t avg_inst = int_vs_verts ? (uint32_t)(int_vs_insts / int_vs_verts) : 0;
-            rt_log("X360 PERF f=%d fps=%.1f draws/f=%u vs_vtx/f=%u inst/v=%u tex_up=%u swraps=%u",
+            uint32_t cpu_vtx = int_vs_verts > int_vs_fast_verts ? (int_vs_verts - int_vs_fast_verts) : 0;
+            uint32_t avg_inst = cpu_vtx ? (uint32_t)(int_vs_insts / cpu_vtx) : 0;
+            rt_log("X360 PERF f=%d fps=%.1f draws/f=%u vs_vtx/f=%u fast_vtx/f=%u inst/v=%u tex_up=%u swraps=%u",
                    rt_frame, fps, int_draws / (uint32_t)df, int_vs_verts / (uint32_t)df,
-                   avg_inst, int_tex_up, int_swraps);
+                   int_vs_fast_verts / (uint32_t)df, avg_inst, int_tex_up, int_swraps);
+            int top_idx[3] = {-1, -1, -1};
+            for (int k = 0; k < 1024; k++) {
+                if (!vs_table[k].used || !vs_table[k].prof_verts) continue;
+                uint32_t pv = vs_table[k].prof_verts;
+                if (top_idx[0] < 0 || pv > vs_table[top_idx[0]].prof_verts) {
+                    top_idx[2] = top_idx[1]; top_idx[1] = top_idx[0]; top_idx[0] = k;
+                } else if (top_idx[1] < 0 || pv > vs_table[top_idx[1]].prof_verts) {
+                    top_idx[2] = top_idx[1]; top_idx[1] = k;
+                } else if (top_idx[2] < 0 || pv > vs_table[top_idx[2]].prof_verts) {
+                    top_idx[2] = k;
+                }
+            }
+            if (top_idx[0] >= 0) {
+                rt_log("VS_PROFILE #0 s=%d k=%u inst=%d v/f=%u d/f=%u | #1 s=%d k=%u inst=%d v/f=%u d/f=%u | #2 s=%d k=%u inst=%d v/f=%u d/f=%u",
+                       top_idx[0], vs_table[top_idx[0]].fast_kind, vs_table[top_idx[0]].n_insts, vs_table[top_idx[0]].prof_verts / (uint32_t)df, vs_table[top_idx[0]].prof_draws / (uint32_t)df,
+                       top_idx[1], top_idx[1] >= 0 ? vs_table[top_idx[1]].fast_kind : 0, top_idx[1] >= 0 ? vs_table[top_idx[1]].n_insts : 0, top_idx[1] >= 0 ? vs_table[top_idx[1]].prof_verts / (uint32_t)df : 0, top_idx[1] >= 0 ? vs_table[top_idx[1]].prof_draws / (uint32_t)df : 0,
+                       top_idx[2], top_idx[2] >= 0 ? vs_table[top_idx[2]].fast_kind : 0, top_idx[2] >= 0 ? vs_table[top_idx[2]].n_insts : 0, top_idx[2] >= 0 ? vs_table[top_idx[2]].prof_verts / (uint32_t)df : 0, top_idx[2] >= 0 ? vs_table[top_idx[2]].prof_draws / (uint32_t)df : 0);
+            }
+            for (int k = 0; k < 1024; k++) { vs_table[k].prof_verts = 0; vs_table[k].prof_draws = 0; }
             perf_t0 = now;
             perf_f0 = rt_frame;
-            int_draws = int_vs_verts = int_tex_up = int_swraps = 0;
+            int_draws = int_vs_verts = int_vs_fast_verts = int_tex_up = int_swraps = 0;
             int_vs_insts = 0;
         }
         static int prev_frame_draws = 0, dbg_low_cnt = 0;
@@ -2266,7 +2660,7 @@ METHOD(dev_Present, 5) {
         }
         prev_frame_draws = frame_draws;
         frame_draws = 0;
-        frame_vs_verts = frame_tex_uploads = frame_scratch_wraps = 0;
+        frame_vs_verts = frame_vs_fast_verts = frame_tex_uploads = frame_scratch_wraps = 0;
         frame_vs_insts = 0;
     }
 
@@ -2293,8 +2687,8 @@ METHOD(dev_Present, 5) {
     }
 
     if (!target_bound) {
-        cur_rt_w = disp_w;
-        cur_rt_h = disp_h;
+        cur_rt_w = log_rt_w = disp_w;
+        cur_rt_h = log_rt_h = disp_h;
         xsdk_gpu_set_target(disp_w, disp_h);
         target_bound = 1;
         xcache_invalidate();
@@ -2512,7 +2906,7 @@ METHOD(dev_CopyRects, 6) {
             /* 从当前 eDRAM RT (如 backbuffer) 直接 Resolve 到目标 RT 纹理 */
             xenos_ensure_target();
             uint32_t cur_pitch = (cur_rt_w + 31u) & ~31u;
-            if (dp->gpu_tex.pitch == cur_pitch && dp->h <= cur_rt_h) {
+            if (dp->gpu_tex.pitch == cur_pitch && dp->gpu_tex.height <= cur_rt_h) {
                 xsdk_gpu_set_resolve_clears(false, false);
                 xsdk_gpu_resolve_texture(&dp->gpu_tex, 0);
                 xsdk_gpu_set_resolve_clears(true, true);
@@ -2697,6 +3091,14 @@ METHOD(dev_Clear, 7) {
             int32_t y1 = (int32_t)MEM32(prects + 16 * i + 4);
             int32_t x2 = (int32_t)MEM32(prects + 16 * i + 8);
             int32_t y2 = (int32_t)MEM32(prects + 16 * i + 12);
+            if (log_rt_w != cur_rt_w && log_rt_w > 0) {
+                x1 = (int32_t)((int64_t)x1 * cur_rt_w / log_rt_w);
+                x2 = (int32_t)((int64_t)x2 * cur_rt_w / log_rt_w);
+            }
+            if (log_rt_h != cur_rt_h && log_rt_h > 0) {
+                y1 = (int32_t)((int64_t)y1 * cur_rt_h / log_rt_h);
+                y2 = (int32_t)((int64_t)y2 * cur_rt_h / log_rt_h);
+            }
             if (x1 < 0) x1 = 0;
             if (y1 < 0) y1 = 0;
             if (x2 > (int32_t)cur_rt_w) x2 = (int32_t)cur_rt_w;
@@ -2996,6 +3398,7 @@ METHOD(dev_CreateVertexShader, 5) {
                                     if (hi > 11) hi = 11;
                                     if (hi > v->max_r) v->max_r = hi;
                                 }
+                                if (srel) v->has_rel = 1;
                                 if (stype == 2) {
                                     if (srel) v->max_c = 95;
                                     else {
@@ -3010,8 +3413,252 @@ METHOD(dev_CreateVertexShader, 5) {
                     }
                     p += 4 + 4 * (uint32_t)np;
                 }
+                /* 反向死代码消除（清除被丢弃的 oFog / oD1 / oT0.zw 等无用临时计算） */
+                if (v->n_insts > 0) {
+                    uint32_t live = 0;
+                    uint8_t *keep = (uint8_t *)calloc((size_t)v->n_insts, 1);
+                    if (keep) {
+                        for (int ii = v->n_insts - 1; ii >= 0; ii--) {
+                            const XVsInst *ins = &v->insts[ii];
+                            uint8_t ds = ins->dst_slot;
+                            int is_out = (ds == 12 || ds == 13 || (ds == 14 && (ins->dst_mask & 3u) != 0));
+                            if (is_out || (live & (1u << ds))) {
+                                keep[ii] = 1;
+                                if (!is_out && ins->dst_mask == 0xFu) live &= ~(1u << ds);
+                                for (int k = 0; k < ins->n_src; k++) {
+                                    if (ins->src_rel[k]) live |= (1u << 15);
+                                    if (ins->src_type[k] == 0 && ins->src_idx[k] < 12) {
+                                        int cnt = (ins->op >= 20 && ins->op <= 24 && k == 1) ? 4 : 1;
+                                        for (int r = 0; r < cnt && ins->src_idx[k] + r < 12; r++)
+                                            live |= (1u << (ins->src_idx[k] + r));
+                                    }
+                                }
+                            }
+                        }
+                        int nw = 0;
+                        memset(used_in, 0, sizeof used_in);
+                        v->max_r = -1;
+                        v->has_rel = 0;
+                        for (int ii = 0; ii < v->n_insts; ii++) {
+                            if (!keep[ii]) continue;
+                            XVsInst ins = v->insts[ii];
+                            v->insts[nw++] = ins;
+                            if (ins.dst_slot < 12 && (int)ins.dst_slot > v->max_r) v->max_r = (int)ins.dst_slot;
+                            for (int k = 0; k < ins.n_src; k++) {
+                                if (ins.src_rel[k]) v->has_rel = 1;
+                                if (ins.src_type[k] == 1 && ins.src_idx[k] < 16) used_in[ins.src_idx[k]] = 1;
+                                if (ins.src_type[k] == 0 && ins.src_idx[k] < 12) {
+                                    int hi = (int)ins.src_idx[k] + ((ins.op >= 20 && ins.op <= 24 && k == 1) ? 3 : 0);
+                                    if (hi > 11) hi = 11;
+                                    if (hi > v->max_r) v->max_r = hi;
+                                }
+                            }
+                        }
+                        v->n_insts = nw;
+                        free(keep);
+                    }
+                }
                 for (int r = 0; r < 16; r++)
                     if (used_in[r]) v->active_regs[v->n_active_in++] = (uint8_t)r;
+
+                /* 分类 VS_FAST_MVP (全 GPU，支持直接写 oPos 或先写 rT 再 mov oPos, rT) 与 VS_FAST_OPOS */
+                v->opos_inst = -1;
+                if (!v->has_rel && v->n_insts > 0) {
+                    int opos_slot = 12;
+                    int opos_mov_idx = -1;
+                    int opos_writes = 0;
+                    for (int ii = 0; ii < v->n_insts; ii++) {
+                        if (v->insts[ii].dst_slot == 12) {
+                            opos_writes++;
+                            if (v->insts[ii].op == 1 && v->insts[ii].dst_mask == 0xFu &&
+                                v->insts[ii].src_type[0] == 0 && v->insts[ii].src_mode[0] == 0 &&
+                                v->insts[ii].src_idx[0] < 12) {
+                                opos_mov_idx = ii;
+                            }
+                        }
+                    }
+                    if (opos_writes == 1 && opos_mov_idx >= 0) {
+                        int cand = (int)v->insts[opos_mov_idx].src_idx[0];
+                        int used_elsewhere = 0;
+                        for (int ii = 0; ii < v->n_insts; ii++) {
+                            if (ii == opos_mov_idx) continue;
+                            const XVsInst *ins = &v->insts[ii];
+                            for (int k = 0; k < ins->n_src; k++) {
+                                if (ins->src_type[k] == 0) {
+                                    int lo = (int)ins->src_idx[k];
+                                    int hi = lo + ((ins->op >= 20 && ins->op <= 24 && k == 1) ? 3 : 0);
+                                    if (cand >= lo && cand <= hi) used_elsewhere = 1;
+                                }
+                            }
+                        }
+                        if (!used_elsewhere) opos_slot = cand;
+                        else opos_mov_idx = -1;
+                    } else {
+                        opos_mov_idx = -1;
+                    }
+
+                    int opos_m4x4_cnt = 0, opos_m4x4_idx = -1, opos_other_cnt = 0;
+                    int dp4_mask = 0, dp4_pos_reg = -1, dp4_base = -1, dp4_ok = 1;
+                    int m4x4_pos_reg = -1, m4x4_base = -1;
+                    int col_cnt = 0, col_kind = 0, col_reg = 0, col_ok = 1;
+                    int tex_cnt = 0, tex_kind = 0, tex_reg = 0, tex_ok = 1;
+                    int other_inst = 0;
+                    for (int ii = 0; ii < v->n_insts; ii++) {
+                        if (ii == opos_mov_idx) continue;
+                        const XVsInst *ins = &v->insts[ii];
+                        if ((int)ins->dst_slot == opos_slot) {
+                            if (ins->op == 20 && ins->dst_mask == 0xFu &&
+                                ins->src_type[0] == 1 && ins->src_mode[0] == 0 &&
+                                ins->src_type[1] == 2 && !ins->src_rel[1] && ins->src_idx[1] <= 92) {
+                                opos_m4x4_cnt++;
+                                opos_m4x4_idx = ii;
+                                m4x4_pos_reg = (int)ins->src_idx[0];
+                                m4x4_base = (int)ins->src_idx[1];
+                            } else if (ins->op == 9 && (ins->dst_mask == 1 || ins->dst_mask == 2 || ins->dst_mask == 4 || ins->dst_mask == 8)) {
+                                int comp = (ins->dst_mask == 1) ? 0 : (ins->dst_mask == 2 ? 1 : (ins->dst_mask == 4 ? 2 : 3));
+                                int pr = -1, cr = -1;
+                                if (ins->src_type[0] == 1 && ins->src_mode[0] == 0 && ins->src_type[1] == 2 && !ins->src_rel[1] && ins->src_mode[1] == 0) {
+                                    pr = (int)ins->src_idx[0]; cr = (int)ins->src_idx[1];
+                                } else if (ins->src_type[1] == 1 && ins->src_mode[1] == 0 && ins->src_type[0] == 2 && !ins->src_rel[0] && ins->src_mode[0] == 0) {
+                                    pr = (int)ins->src_idx[1]; cr = (int)ins->src_idx[0];
+                                }
+                                if (pr >= 0 && cr >= comp && (cr - comp) <= 92 && !(dp4_mask & ins->dst_mask)) {
+                                    if (dp4_pos_reg < 0) { dp4_pos_reg = pr; dp4_base = cr - comp; }
+                                    if (dp4_pos_reg == pr && dp4_base == cr - comp) dp4_mask |= ins->dst_mask;
+                                    else dp4_ok = 0;
+                                } else dp4_ok = 0;
+                                opos_other_cnt++;
+                            } else {
+                                opos_other_cnt++;
+                                dp4_ok = 0;
+                            }
+                        } else if (ins->dst_slot == 13) {
+                            if (ins->op == 1 && ins->dst_mask == 0xFu && ins->src_mode[0] == 0 && !ins->src_rel[0] &&
+                                (ins->src_type[0] == 1 || ins->src_type[0] == 2)) {
+                                col_cnt++;
+                                col_kind = (int)ins->src_type[0];
+                                col_reg = (int)ins->src_idx[0];
+                            } else col_ok = 0;
+                        } else if (ins->dst_slot == 14) {
+                            if (ins->op == 1 && (ins->dst_mask == 0xFu || (ins->dst_mask & 3u) == 3u) && ins->src_mode[0] == 0 && !ins->src_rel[0] &&
+                                (ins->src_type[0] == 1 || ins->src_type[0] == 2)) {
+                                tex_cnt++;
+                                tex_kind = (int)ins->src_type[0];
+                                tex_reg = (int)ins->src_idx[0];
+                            } else tex_ok = 0;
+                        } else {
+                            other_inst++;
+                        }
+                    }
+                    if (!other_inst && col_ok && col_cnt <= 1 && tex_ok && tex_cnt <= 1) {
+                        if (opos_m4x4_cnt == 1 && opos_other_cnt == 0) {
+                            v->fast_kind = 1;
+                            v->pos_reg = (int8_t)m4x4_pos_reg;
+                            v->mvp_base = (int8_t)m4x4_base;
+                            v->col_kind = (int8_t)col_kind; v->col_reg = (int8_t)col_reg;
+                            v->tex_kind = (int8_t)tex_kind; v->tex_reg = (int8_t)tex_reg;
+                        } else if (opos_m4x4_cnt == 0 && dp4_ok && dp4_mask == 0xF && opos_other_cnt == 4) {
+                            v->fast_kind = 1;
+                            v->pos_reg = (int8_t)dp4_pos_reg;
+                            v->mvp_base = (int8_t)dp4_base;
+                            v->col_kind = (int8_t)col_kind; v->col_reg = (int8_t)col_reg;
+                            v->tex_kind = (int8_t)tex_kind; v->tex_reg = (int8_t)tex_reg;
+                        }
+                    } else if (opos_slot == 12 && opos_m4x4_cnt == 1 && opos_other_cnt == 0) {
+                        v->fast_kind = 2;
+                        v->opos_inst = (int16_t)opos_m4x4_idx;
+                        v->pos_reg = (int8_t)m4x4_pos_reg;
+                        v->mvp_base = (int8_t)m4x4_base;
+                    }
+                } else if (v->has_rel && v->n_insts >= 22) {
+                    /* 精确匹配 SH4 角色蒙皮+光照着色器族（1..4 骨骼, 0..3 点光, 3 方向光, 可选轮廓 Alpha） */
+                    const XVsInst *in = v->insts;
+                    int nn = v->n_insts, ii = 0, ok = 1;
+                    int nb = 1, np = 0, hrim = 0;
+                    if (ii + 3 > nn ||
+                        !(in[ii].op == 1 && in[ii].dst_slot == 15 && in[ii].src_type[0] == 1 && in[ii].src_idx[0] == 3 && in[ii].src_swz[0] == 0x00) ||
+                        !(in[ii+1].op == 21 && in[ii+1].dst_slot == 0 && in[ii+1].src_type[0] == 1 && in[ii+1].src_idx[0] == 0 && in[ii+1].src_mode[0] == 0 &&
+                          in[ii+1].src_type[1] == 2 && in[ii+1].src_idx[1] == 0 && in[ii+1].src_rel[1]) ||
+                        !(in[ii+2].op == 23 && in[ii+2].dst_slot == 1 && in[ii+2].src_type[0] == 1 && in[ii+2].src_idx[0] == 1 && in[ii+2].src_mode[0] == 0 &&
+                          in[ii+2].src_type[1] == 2 && in[ii+2].src_idx[1] == 0 && in[ii+2].src_rel[1])) {
+                        ok = 0;
+                    } else {
+                        ii += 3;
+                        if (ii + 2 <= nn && in[ii].op == 5 && in[ii].dst_slot == 0 && in[ii].src_type[1] == 1 && in[ii].src_idx[1] == 4 && in[ii].src_swz[1] == 0x00) {
+                            if (!(in[ii+1].op == 5 && in[ii+1].dst_slot == 1 && in[ii+1].src_type[1] == 1 && in[ii+1].src_idx[1] == 4 && in[ii+1].src_swz[1] == 0x00)) ok = 0;
+                            ii += 2;
+                            static const uint8_t bswz[3] = {0x55, 0xAA, 0xFF};
+                            for (int kb = 0; ok && kb < 3; kb++) {
+                                if (ii + 5 <= nn && in[ii].op == 1 && in[ii].dst_slot == 15 && in[ii].src_type[0] == 1 && in[ii].src_idx[0] == 3 && in[ii].src_swz[0] == bswz[kb]) {
+                                    if (!(in[ii+1].op == 21 && in[ii+1].dst_slot == 2 && in[ii+2].op == 23 && in[ii+2].dst_slot == 3 &&
+                                          in[ii+3].op == 4 && in[ii+3].dst_slot == 0 && in[ii+3].src_type[1] == 1 && in[ii+3].src_idx[1] == 4 && in[ii+3].src_swz[1] == bswz[kb] &&
+                                          in[ii+4].op == 4 && in[ii+4].dst_slot == 1 && in[ii+4].src_type[1] == 1 && in[ii+4].src_idx[1] == 4 && in[ii+4].src_swz[1] == bswz[kb])) {
+                                        ok = 0; break;
+                                    }
+                                    ii += 5; nb++;
+                                } else break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        if (ii + 7 > nn ||
+                            !(in[ii].op == 1 && in[ii].dst_slot == 0 && in[ii].dst_mask == 8 && in[ii].src_type[0] == 2 && in[ii].src_idx[0] == 1 && in[ii].src_swz[0] == 0xFF) ||
+                            !(in[ii+1].op == 1 && in[ii+1].dst_slot == 1 && in[ii+1].dst_mask == 8 && in[ii+1].src_type[0] == 2 && in[ii+1].src_idx[0] == 1 && in[ii+1].src_swz[0] == 0xFF) ||
+                            !(in[ii+2].op == 8 && in[ii+2].dst_slot == 9 && in[ii+2].src_type[0] == 0 && in[ii+2].src_idx[0] == 1 && in[ii+2].src_type[1] == 0 && in[ii+2].src_idx[1] == 1) ||
+                            !(in[ii+3].op == 7 && in[ii+3].dst_slot == 8 && in[ii+3].src_type[0] == 0 && in[ii+3].src_idx[0] == 9) ||
+                            !(in[ii+4].op == 5 && in[ii+4].dst_slot == 1 && in[ii+4].src_type[0] == 0 && in[ii+4].src_idx[0] == 1 && in[ii+4].src_type[1] == 0 && in[ii+4].src_idx[1] == 8) ||
+                            !(in[ii+5].op == 20 && in[ii+5].dst_slot == 4 && in[ii+5].src_type[0] == 0 && in[ii+5].src_idx[0] == 0 && in[ii+5].src_type[1] == 2 && in[ii+5].src_idx[1] == 10 && !in[ii+5].src_rel[1]) ||
+                            !(in[ii+6].op == 1 && in[ii+6].dst_slot == 2 && in[ii+6].src_type[0] == 2 && in[ii+6].src_idx[0] == 0 && in[ii+6].src_mode[0] == 0)) {
+                            ok = 0;
+                        } else {
+                            ii += 7;
+                        }
+                    }
+                    for (int kp = 0; ok && kp < 3; kp++) {
+                        int pb = 22 + 3 * kp;
+                        if (ii + 11 <= nn && in[ii].op == 2 && in[ii].dst_slot == 9 && in[ii].src_type[0] == 0 && in[ii].src_idx[0] == 0 &&
+                            in[ii].src_type[1] == 2 && in[ii].src_idx[1] == (uint16_t)pb && (in[ii].src_mode[1] & 1u)) {
+                            if (!(in[ii+1].op == 8 && in[ii+2].op == 7 && in[ii+3].op == 5 && in[ii+4].op == 8 &&
+                                  in[ii+5].op == 5 && in[ii+5].src_type[1] == 2 && in[ii+5].src_idx[1] == (uint16_t)(pb + 2) &&
+                                  in[ii+6].op == 2 && in[ii+6].src_type[1] == 2 && in[ii+6].src_idx[1] == (uint16_t)(pb + 2) &&
+                                  in[ii+7].op == 11 && in[ii+8].op == 10 && in[ii+9].op == 5 &&
+                                  in[ii+10].op == 4 && in[ii+10].dst_slot == 2 && in[ii+10].src_type[1] == 2 && in[ii+10].src_idx[1] == (uint16_t)(pb + 1))) {
+                                ok = 0; break;
+                            }
+                            ii += 11; np++;
+                        } else break;
+                    }
+                    if (ok) {
+                        if (ii + 10 > nn ||
+                            !(in[ii].op == 8 && in[ii].src_type[1] == 2 && in[ii].src_idx[1] == 14 &&
+                              in[ii+1].op == 8 && in[ii+1].src_type[1] == 2 && in[ii+1].src_idx[1] == 15 &&
+                              in[ii+2].op == 8 && in[ii+2].src_type[1] == 2 && in[ii+2].src_idx[1] == 16 &&
+                              in[ii+3].op == 11 &&
+                              in[ii+4].op == 4 && in[ii+4].src_type[1] == 2 && in[ii+4].src_idx[1] == 18 &&
+                              in[ii+5].op == 4 && in[ii+5].src_type[1] == 2 && in[ii+5].src_idx[1] == 19 &&
+                              in[ii+6].op == 4 && in[ii+6].src_type[1] == 2 && in[ii+6].src_idx[1] == 20 &&
+                              in[ii+7].op == 1 && in[ii+7].dst_slot == 11 && in[ii+7].dst_mask == 8 &&
+                              in[ii+8].op == 1 && in[ii+8].dst_slot == 2 && in[ii+8].src_type[0] == 2 && in[ii+8].src_idx[0] == 8 &&
+                              in[ii+9].op == 4 && in[ii+9].dst_slot == 13 && in[ii+9].src_type[2] == 2 && in[ii+9].src_idx[2] == 9)) {
+                            ok = 0;
+                        } else {
+                            ii += 10;
+                        }
+                    }
+                    if (ok && ii + 2 <= nn && in[ii].op == 8 && in[ii].src_type[1] == 2 && in[ii].src_idx[1] == 5 &&
+                        in[ii+1].op == 2 && in[ii+1].dst_slot == 13 && in[ii+1].dst_mask == 8) {
+                        hrim = 1; ii += 2;
+                    }
+                    if (ok && ii + 2 == nn &&
+                        in[ii].op == 1 && in[ii].dst_slot == 14 && in[ii].src_type[0] == 1 && in[ii].src_idx[0] == 2 &&
+                        in[ii+1].op == 1 && in[ii+1].dst_slot == 12 && in[ii+1].src_type[0] == 0 && in[ii+1].src_idx[0] == 4) {
+                        v->fast_kind = 3;
+                        v->mvp_base = 10;
+                        v->skin_bones = (uint8_t)nb;
+                        v->skin_pts = (uint8_t)np;
+                        v->skin_rim = (uint8_t)hrim;
+                    }
+                }
             }
             MEM32_W(ARG(3), VS_BASE + (uint32_t)i);
             return 0;
